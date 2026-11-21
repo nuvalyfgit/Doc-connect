@@ -1,0 +1,198 @@
+@import "tailwindcss";
+
+/* ------------------------------------------------------------------ tokens
+   NuvaLyf brand guidelines: teal #0B7A78 -> green #2F7D5F, Inter, zinc neutrals. */
+@theme {
+  /* NuvaLyf brand: primary teal -> brand green gradient, teal tints, zinc neutrals. */
+  --color-brand: #0b7a78;
+  --color-brand-500: #2f7d5f;
+  --color-brand-600: #096563;
+  --color-brand-700: #115e59;
+  --color-brand-800: #115e59;
+  --color-brand-900: #22303a; /* brand slate; .bg-brand-900 paints the brand gradient */
+  --color-mint-50: #f0fdfa;
+  --color-mint-100: #ccfbf1;
+  --color-mint-200: #99f6e4;
+  --color-mint-300: #5eead4;
+  --color-lime: #99f6e4; /* light teal highlight on the dark gradient */
+
+  --color-ink: #18181b;
+  --color-ink-2: #52525b;
+  --color-ink-3: #71717a;
+  --color-line: #e4e4e7;
+  --color-success: #059669;
+  --color-warn: #b45309;
+  --color-danger: #dc2626;
+  --color-info: #0369a1;
+
+  --grad-from: #0b7a78;
+  --grad-to: #2f7d5f;
+
+  --font-display: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --radius-xl2: 0.75rem;
+  --shadow-lift: 0 1px 0 rgba(24, 24, 27, 0.04), 0 12px 32px -12px rgba(11, 122, 120, 0.22);
+  --shadow-hard: 0 1px 2px rgba(24, 24, 27, 0.08), 0 4px 12px -4px rgba(24, 24, 27, 0.12);
+
+  --animate-marquee: marquee 38s linear infinite;
+  --animate-ecg: ecg 2.6s ease-in-out infinite;
+  --animate-ping-slow: ping-slow 2.4s cubic-bezier(0, 0, 0.2, 1) infinite;
+  --animate-rise: rise 0.7s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  --animate-flip: flip 0.6s cubic-bezier(0.3, 1.4, 0.5, 1) both;
+  --animate-blink: blink 1.2s steps(2, start) infinite;
+  --animate-draw: draw 1.1s cubic-bezier(0.6, 0, 0.2, 1) 0.45s both;
+
+  @keyframes wiggle {
+    0%, 100% { transform: rotate(0); }
+    20% { transform: rotate(14deg); }
+    40% { transform: rotate(-12deg); }
+    60% { transform: rotate(8deg); }
+    80% { transform: rotate(-4deg); }
+  }
+  @keyframes draw {
+    from { stroke-dashoffset: 460; }
+    to { stroke-dashoffset: 0; }
+  }
+
+  @keyframes marquee {
+    to { transform: translateX(-50%); }
+  }
+  @keyframes ecg {
+    0% { stroke-dashoffset: 600; }
+    60% { stroke-dashoffset: 0; }
+    100% { stroke-dashoffset: -600; }
+  }
+  @keyframes ping-slow {
+    0% { transform: scale(1); opacity: 0.55; }
+    80%, 100% { transform: scale(2.4); opacity: 0; }
+  }
+  @keyframes rise {
+    from { opacity: 0; transform: translateY(18px); }
+    to { opacity: 1; transform: none; }
+  }
+  @keyframes flip {
+    0% { transform: rotateX(90deg); opacity: 0; }
+    100% { transform: rotateX(0); opacity: 1; }
+  }
+  @keyframes blink {
+    to { visibility: hidden; }
+  }
+}
+
+@layer base {
+  html { -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
+  body { background: linear-gradient(to bottom right, #f0fdfa, #fafafa, #ecfdf5) fixed #fafafa; color: var(--color-ink); font-family: var(--font-sans); }
+  ::selection { background: var(--color-lime); color: var(--color-brand-900); }
+  :focus-visible { outline: 2px solid var(--color-brand); outline-offset: 2px; border-radius: 6px; }
+  input, select, textarea, button { font: inherit; }
+}
+
+/* ------------------------------------------------------------------ signature pieces */
+@layer components {
+  .display { font-family: var(--font-display); letter-spacing: -0.02em; line-height: 1.1; }
+  .bg-brand-900, .bg-brand-800 { background-image: linear-gradient(to bottom right, var(--grad-from), var(--grad-to)); }
+  .eyebrow {
+    font-family: var(--font-sans);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+  /* Dot texture used behind heroes */
+  .dot-grid {
+    background-image: radial-gradient(var(--color-mint-200) 1.2px, transparent 1.2px);
+    background-size: 22px 22px;
+  }
+  .dot-grid-dark {
+    background-image: radial-gradient(rgba(153, 246, 228, 0.16) 1.2px, transparent 1.2px);
+    background-size: 22px 22px;
+  }
+
+  /* Clinic token ticket: notched sides + perforation. Our core visual motif. */
+  .ticket {
+    position: relative;
+    background: #fff;
+    border: 1px solid var(--color-line);
+    border-radius: 14px;
+    --notch: 13px;
+    -webkit-mask: radial-gradient(circle var(--notch) at 0 var(--cut, 62%), #0000 98%, #000) left / 51% 100% no-repeat,
+      radial-gradient(circle var(--notch) at 100% var(--cut, 62%), #0000 98%, #000) right / 51% 100% no-repeat;
+    mask: radial-gradient(circle var(--notch) at 0 var(--cut, 62%), #0000 98%, #000) left / 51% 100% no-repeat,
+      radial-gradient(circle var(--notch) at 100% var(--cut, 62%), #0000 98%, #000) right / 51% 100% no-repeat;
+  }
+  .perf {
+    border-top: 1px dashed var(--color-ink-3);
+    opacity: 0.4;
+  }
+
+  .card {
+    background: #fff;
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-xl2);
+  }
+
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 0.5rem;
+    height: 2.75rem; padding: 0 1.15rem; border-radius: 10px;
+    font-weight: 600; font-size: 0.925rem; white-space: nowrap;
+    transition: transform 0.15s ease, background 0.15s ease, box-shadow 0.15s ease, color 0.15s ease;
+    cursor: pointer;
+  }
+  .btn:active { transform: translateY(1px) scale(0.99); }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-primary { background: linear-gradient(to bottom right, var(--grad-from), var(--grad-to)); color: #fff; }
+  .btn-primary:hover { filter: brightness(0.92); }
+  .btn-ink { background: var(--color-ink); color: #fff; }
+  .btn-ink:hover { background: var(--color-brand-900); }
+  .btn-ghost { background: #fff; color: var(--color-ink); border: 1px solid var(--color-line); }
+  .btn-ghost:hover { border-color: var(--color-ink-3); background: #fafafa; }
+  .btn-lime { background: var(--color-lime); color: var(--color-brand-900); }
+  .btn-lime:hover { filter: brightness(0.96); }
+  .btn-pop { box-shadow: var(--shadow-hard); }
+  .btn-pop:hover { box-shadow: 0 2px 4px rgba(24, 24, 27, 0.1), 0 8px 20px -6px rgba(24, 24, 27, 0.18); }
+  .btn-sm { height: 2.25rem; padding: 0 0.9rem; font-size: 0.85rem; }
+
+  .field {
+    width: 100%; height: 3rem; padding: 0 1rem;
+    border: 1px solid var(--color-line); border-radius: 10px; background: #fff;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  textarea.field { height: auto; padding: 0.75rem 1rem; }
+  .field:focus { outline: none; border-color: var(--color-brand); box-shadow: 0 0 0 4px var(--color-mint-100); }
+  .label { display: block; font-size: 0.8rem; font-weight: 600; color: var(--color-ink-2); margin-bottom: 0.4rem; }
+
+  .chip {
+    display: inline-flex; align-items: center; gap: 0.35rem;
+    height: 1.75rem; padding: 0 0.7rem; border-radius: 999px;
+    font-size: 0.78rem; font-weight: 600;
+    background: var(--color-mint-100); color: var(--color-brand-700);
+  }
+
+  .scrollbar-none { scrollbar-width: none; }
+  .scrollbar-none::-webkit-scrollbar { display: none; }
+}
+
+@media print {
+  body > header, header.sticky, footer.mt-24, aside.dc-sidebar, .toast-stack { display: none !important; }
+  body { background: #fff; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+}
+
+/* Panel accents: same layout, different accent (brand guidelines section 4). */
+[data-panel="platform"] {
+  --color-brand: #7c3aed; --color-brand-500: #4f46e5; --color-brand-600: #6d28d9; --color-brand-700: #6d28d9; --color-brand-800: #6d28d9;
+  --color-mint-50: #f5f3ff; --color-mint-100: #ede9fe; --color-mint-200: #ddd6fe; --color-mint-300: #c4b5fd; --color-lime: #ddd6fe;
+  --grad-from: #7c3aed; --grad-to: #4f46e5;
+}
+[data-panel="compliance"] {
+  --color-brand: #0369a1; --color-brand-500: #1e40af; --color-brand-600: #075985; --color-brand-700: #075985; --color-brand-800: #075985;
+  --color-mint-50: #f0f9ff; --color-mint-100: #e0f2fe; --color-mint-200: #bae6fd; --color-mint-300: #7dd3fc; --color-lime: #bae6fd;
+  --grad-from: #0369a1; --grad-to: #1e40af;
+}

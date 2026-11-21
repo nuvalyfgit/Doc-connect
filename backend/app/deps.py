@@ -1,0 +1,72 @@
+"""Auth dependencies.
+
+Three portals, three separate logins. Each portal has its own cookie, so a
+person can be signed in as a patient and as a doctor in the same browser, and
+a patient token can never open a doctor or admin endpoint.
+"""
+
+from typing import Annotated, Literal
+
+from fastapi import Depends, HTTPException, Request, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.db import get_db
+from app.models import Doctor, Role, User
+from app.security import decode_token
+
+Portal = Literal["patient", "doctor", "admin"]
+
+PORTAL_ROLES: dict[str, set[Role]] = {
+    "patient": {Role.patient},
+    "doctor": {Role.doctor},
+    "admin": {Role.clinic_admin, Role.super_admin},
+}
+
+
+def cookie_name(portal: str) -> str:
+    return f"dc_{portal}"
+
+
+DB = Annotated[AsyncSession, Depends(get_db)]
+
+
+def _user_for(portal: Portal):
+    async def dependency(request: Request, db: DB) -> User:
+        token = request.cookies.get(cookie_name(portal))
+        auth = request.headers.get("authorization", "")
+        if not token and auth.lower().startswith("bearer "):
+            token = auth[7:]
+        claims = decode_token(token) if token else None
+        if not claims or claims.get("portal") != portal:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Please sign in")
+        user = await db.get(User, int(claims["sub"]))
+        if not user or not user.is_active or user.role not in PORTAL_ROLES[portal]:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Please sign in")
+        return user
+
+    return dependency
+
+
+current_patient = _user_for("patient")
+current_admin_user = _user_for("admin")
+_current_doctor_user = _user_for("doctor")
+
+
+async def current_doctor(
+    db: DB, user: Annotated[User, Depends(_current_doctor_user)]
+) -> Doctor:
+    doctor = await db.scalar(
+        select(Doctor)
+        .where(Doctor.user_id == user.id)
+        .options(selectinload(Doctor.user), selectinload(Doctor.specialty))
+    )
+    if not doctor:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "No doctor profile for this account")
+    return doctor
+
+
+PatientUser = Annotated[User, Depends(current_patient)]
+AdminUser = Annotated[User, Depends(current_admin_user)]
+CurrentDoctor = Annotated[Doctor, Depends(current_doctor)]
