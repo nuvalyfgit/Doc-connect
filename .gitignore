@@ -18,6 +18,12 @@ __pycache__/
 *.db
 *.sqlite
 *.sqlite3
+# SQLite's sidecar files. `*.db` does not cover these, and `_test.db-journal` was
+# committed because of it -- a transient artifact of whichever test run happened to be
+# interrupted.
+*.db-journal
+*.db-wal
+*.db-shm
 
 # node / next
 node_modules/

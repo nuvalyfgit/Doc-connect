@@ -1,7 +1,22 @@
 import os
 import pathlib
 
-_DB = pathlib.Path(__file__).parent / "_test.db"
+# Where the SQLite test database file lives.
+#
+# Beside this file by default, which is what you want when running pytest directly.
+# Inside Docker the compose `test` service sets TEST_DB_DIR=/tmp, because `./backend` is
+# bind-mounted from the host and on Docker Desktop for Windows that mount is a network
+# filesystem. SQLite does a lot of small writes and locking, and over that mount it
+# intermittently fails outright:
+#
+#   sqlite3.OperationalError: disk I/O error
+#   [SQL: CREATE TABLE notifications (...)]
+#
+# That is not a test result, but it reads exactly like one in a 10-minute run, and a
+# deploy gate nobody trusts is not a gate. A container-local path removes the mount from
+# the picture entirely; the file is thrown away with the container either way.
+_DB_DIR = pathlib.Path(os.environ.get("TEST_DB_DIR") or pathlib.Path(__file__).parent)
+_DB = _DB_DIR / "_test.db"
 os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_DB.as_posix()}"
 os.environ["ENVIRONMENT"] = "test"
 

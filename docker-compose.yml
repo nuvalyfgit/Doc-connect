@@ -219,6 +219,11 @@ services:
     environment:
       ENVIRONMENT: test
       TIMEZONE: "${TIMEZONE:-Asia/Kolkata}"
+      # Keep the SQLite test database off the bind mount below. On Docker Desktop for
+      # Windows that mount is a network filesystem, and SQLite's small writes and file
+      # locking intermittently fail there with "disk I/O error" -- which looks like a
+      # test failure and is not one. See backend/tests/conftest.py.
+      TEST_DB_DIR: /tmp
     volumes:
       - ./backend:/app
     command: ["python", "-m", "pytest", "-q"]

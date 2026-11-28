@@ -44,7 +44,9 @@ permissions:
   contents: read
 
 env:
-  PYTHON_VERSION: "3.11.9"
+  # Major.minor on purpose; a patch pin breaks when GitHub rotates the runner OS.
+  # Full reasoning in ci.yml.
+  PYTHON_VERSION: "3.11"
   NODE_VERSION: "20"
 
 jobs:

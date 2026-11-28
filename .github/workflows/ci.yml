@@ -24,7 +24,16 @@ permissions:
   contents: read
 
 env:
-  PYTHON_VERSION: "3.11.9" # matches the Dockerfile
+  # Major.minor, NOT a patch pin. `actions/setup-python` can only install a patch
+  # version that exists for the runner's OS, and GitHub rotates `ubuntu-latest`
+  # underneath you -- the move to Ubuntu 26.04 broke a `3.11.9` pin outright:
+  #   Error: The version '3.11.9' with architecture 'x64' was not found for Ubuntu 26.04
+  # Pinning the patch bought nothing either, because what actually runs in production is
+  # `python:3.11-slim` from backend/Dockerfile, which tracks 3.11.x itself. Matching the
+  # Dockerfile means matching 3.11, so this is both more accurate and self-healing.
+  PYTHON_VERSION: "3.11"
+  # Matches node:20-alpine in frontend/Dockerfile. Node 20 is past end-of-life, so both
+  # want moving to 22 together -- CI and the Dockerfile, in one change.
   NODE_VERSION: "20"
 
 jobs:
