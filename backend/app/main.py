@@ -12,7 +12,7 @@ from app.config import get_settings
 from app.db import create_all
 from app.observability import configure_logging, init_sentry, new_request_id, request_id
 from app.routers import admin, auth, doctor, onboarding, patient, public
-from app.startup_checks import check_production_config
+from app.startup_checks import UnsafeConfiguration, check_production_config
 
 settings = get_settings()
 
@@ -27,6 +27,55 @@ check_production_config(settings)
 
 # Swagger UI loads its own assets, so the strict API policy would break these paths.
 _DOCS_PATHS = ("/docs", "/redoc", "/openapi.json")
+
+
+async def _refuse_leftover_bootstrap_password() -> None:
+    """Refuse to serve a protected environment that still carries the first
+    administrator's password.
+
+    `DOCCONNECT_ADMIN_PASSWORD` exists so the bootstrap can be configured in `.env` like
+    everything else. It has exactly one use, and after it the account lives in the
+    database with only its hash stored -- so the plaintext is no longer configuration,
+    it is a copy of the credentials to the most privileged account on the platform,
+    sitting in the process environment and in the deployment platform's UI, where it is
+    readable by anyone with access to either.
+
+    The check needs the database, which is why it is here rather than in
+    `startup_checks`: it only fires once an administrator actually exists. A first
+    deploy therefore boots normally, and the failure arrives on the next one, naming the
+    variable to remove. Nothing goes down in the meantime -- a container that fails to
+    become healthy means the deploy fails and the previous release keeps serving, the
+    same as a failed migration.
+    """
+    if not settings.is_protected or not settings.admin_bootstrap_password:
+        return
+
+    from sqlalchemy import func, select
+
+    from app.db import SessionLocal
+    from app.models import Role, User
+
+    try:
+        async with SessionLocal() as db:
+            existing = await db.scalar(select(func.count(User.id)).where(User.role == Role.super_admin))
+    except Exception as e:
+        # A database that cannot be reached is a different problem with its own error.
+        # Do not turn it into a confusing complaint about an environment variable.
+        log.warning("could not check for a leftover bootstrap password: %s", e)
+        return
+
+    if existing:
+        raise UnsafeConfiguration(
+            "DOCCONNECT_ADMIN_PASSWORD is still set, and a platform administrator "
+            "already exists. The variable has no remaining purpose -- the account is "
+            "stored as a hash -- so all it does now is keep a plaintext password for "
+            "your most privileged account in the environment and in your deployment "
+            "platform's UI.\n"
+            "Remove DOCCONNECT_ADMIN_PASSWORD (and DOCCONNECT_ADMIN_EMAIL / "
+            "DOCCONNECT_ADMIN_NAME) and redeploy. To add another administrator later, "
+            "set them again for that one deploy, or pass them inline:\n"
+            "  DOCCONNECT_ADMIN_PASSWORD='...' python -m app.create_admin --email ..."
+        )
 
 
 @asynccontextmanager
@@ -46,6 +95,9 @@ async def lifespan(_: FastAPI):
     # (tasks P0-10, P0-05), and startup_checks refuses to boot if this is on there.
     if settings.auto_create_tables:
         await create_all()
+
+    # After the schema exists, so the check can actually query it.
+    await _refuse_leftover_bootstrap_password()
 
     tasks: list[asyncio.Task] = []
     if settings.run_background_jobs:

@@ -54,9 +54,41 @@ def check_password(pw: str) -> None:
         raise Problem(str(e)) from None
 
 
+def bootstrap_value(env_name: str, settings_field: str) -> str:
+    """One of the DOCCONNECT_ADMIN_* values, from the environment or from `.env`.
+
+    os.environ is checked first so a one-off
+
+        DOCCONNECT_ADMIN_PASSWORD='...' python -m app.create_admin
+
+    always beats whatever is in the file. The fallback goes through `Settings`, which is
+    what reads the repo-root `.env`, so the value works the same inside Docker (where
+    Compose injects it) and outside it (where only the file exists).
+    """
+    from app.config import get_settings
+
+    return os.environ.get(env_name) or getattr(get_settings(), settings_field, "") or ""
+
+
+def resolve_identity(email: str | None, name: str | None) -> tuple[str, str]:
+    """The address and name to create, from the arguments or from `.env`.
+
+    Separate from `main` so these messages can be tested directly: `main` wraps its work
+    in `asyncio.run`, which cannot be called from inside a running loop, and this
+    project's test suite runs in one.
+    """
+    email = email or bootstrap_value("DOCCONNECT_ADMIN_EMAIL", "admin_bootstrap_email")
+    name = name or bootstrap_value("DOCCONNECT_ADMIN_NAME", "admin_bootstrap_name")
+    if not email:
+        raise Problem("No address to create. Pass --email, or set DOCCONNECT_ADMIN_EMAIL in .env")
+    if not name:
+        raise Problem("No name to create. Pass --name, or set DOCCONNECT_ADMIN_NAME in .env")
+    return email, name
+
+
 def read_password() -> str:
-    """From the environment for non-interactive use, otherwise prompt twice."""
-    pw = os.environ.get("DOCCONNECT_ADMIN_PASSWORD")
+    """From the environment or `.env` for non-interactive use, otherwise prompt twice."""
+    pw = bootstrap_value("DOCCONNECT_ADMIN_PASSWORD", "admin_bootstrap_password")
     if pw:
         check_password(pw)
         return pw
@@ -148,10 +180,17 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="python -m app.create_admin",
         description="Create a platform or clinic administrator.",
-        epilog="The password comes from DOCCONNECT_ADMIN_PASSWORD or an interactive prompt.",
+        epilog=(
+            "Every value may come from .env instead: DOCCONNECT_ADMIN_EMAIL, "
+            "DOCCONNECT_ADMIN_NAME, DOCCONNECT_ADMIN_PASSWORD. With those set this takes "
+            "no arguments. The password is never a command-line option: argv leaks into "
+            "shell history, `ps` output and `docker inspect`."
+        ),
     )
-    ap.add_argument("--email", required=True, help="sign-in address")
-    ap.add_argument("--name", required=True, help="full name, shown in the admin UI")
+    # Not required: both fall back to DOCCONNECT_ADMIN_EMAIL / _NAME in `.env`, so the
+    # whole bootstrap can be configured in one place and run with no arguments at all.
+    ap.add_argument("--email", default=None, help="sign-in address (or DOCCONNECT_ADMIN_EMAIL)")
+    ap.add_argument("--name", default=None, help="full name (or DOCCONNECT_ADMIN_NAME)")
     ap.add_argument(
         "--role",
         default="super_admin",
@@ -163,7 +202,8 @@ def main(argv: list[str] | None = None) -> int:
 
     async def run() -> int:
         try:
-            await create_admin(args.email, args.name, args.role, args.clinic_id)
+            email, name = resolve_identity(args.email, args.name)
+            await create_admin(email, name, args.role, args.clinic_id)
             return 0
         except Problem as e:
             print(f"error: {e}", file=sys.stderr)

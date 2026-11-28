@@ -14,7 +14,7 @@ from app.main import app
 from app.models import User, UserSession
 from app.seed import DEMO_PASSWORD, seed
 from app.services import mfa, sessions
-from app.startup_checks import collect_problems
+from app.startup_checks import UnsafeConfiguration, collect_problems
 
 pytestmark = pytest.mark.asyncio
 
@@ -387,3 +387,57 @@ async def test_the_public_list_is_deduplicated_and_ordered():
     assert hosts.count("localhost") == 1
     assert hosts.count("example.com") == 1
     assert hosts[0] == "localhost", "the configured list keeps its order"
+
+
+# ------------------------------------------- leftover bootstrap password (P0-26)
+
+
+class TestLeftoverBootstrapPassword:
+    """`DOCCONNECT_ADMIN_PASSWORD` has exactly one use, and keeps its value afterwards.
+
+    Once the account exists it is stored as a hash, so the plaintext in the environment
+    is no longer configuration — it is a spare set of credentials to the most privileged
+    account on the platform, readable by anyone with access to the deployment platform's
+    UI. The app refuses to serve a protected environment in that state.
+    """
+
+    async def _check(self, monkeypatch, *, env: str, password: str, admins: int):
+        import app.main as main_module
+        from app.config import Settings
+        from app.main import _refuse_leftover_bootstrap_password
+
+        monkeypatch.setattr(
+            main_module,
+            "settings",
+            Settings(environment=env, **({"admin_bootstrap_password": password} if password else {})),
+        )
+
+        class _Scalar:
+            async def scalar(self, _stmt):
+                return admins
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_exc):
+                return False
+
+        monkeypatch.setattr("app.db.SessionLocal", lambda: _Scalar())
+        await _refuse_leftover_bootstrap_password()
+
+    @pytest.mark.critical
+    async def test_refuses_when_an_administrator_already_exists(self, monkeypatch):
+        with pytest.raises(UnsafeConfiguration) as e:
+            await self._check(monkeypatch, env="production", password="Str0ng-Passw0rd!2026", admins=1)
+        assert "DOCCONNECT_ADMIN_PASSWORD" in str(e.value)
+
+    async def test_allows_the_first_deploy_when_no_administrator_exists(self, monkeypatch):
+        """Otherwise the variable could never be used for the thing it is for."""
+        await self._check(monkeypatch, env="production", password="Str0ng-Passw0rd!2026", admins=0)
+
+    async def test_allows_a_protected_environment_with_the_password_removed(self, monkeypatch):
+        await self._check(monkeypatch, env="production", password="", admins=3)
+
+    async def test_development_is_left_alone(self, monkeypatch):
+        """A laptop keeping the password in .env is nobody's problem."""
+        await self._check(monkeypatch, env="development", password="Str0ng-Passw0rd!2026", admins=1)

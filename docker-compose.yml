@@ -88,6 +88,13 @@ services:
       UPLOAD_DIR: /app/uploads
       UPLOADS_PERSISTENT: "true"
       MARKETPLACE_COMMISSION_PCT: "${MARKETPLACE_COMMISSION_PCT:-10}"
+      # First-administrator bootstrap, used by `python -m app.create_admin` in this
+      # container's shell. Backend only: the worker never creates accounts. Remove them
+      # from .env once the account exists -- the app refuses to start in production if
+      # the password is still set and an administrator already exists.
+      DOCCONNECT_ADMIN_EMAIL: "${DOCCONNECT_ADMIN_EMAIL:-}"
+      DOCCONNECT_ADMIN_NAME: "${DOCCONNECT_ADMIN_NAME:-}"
+      DOCCONNECT_ADMIN_PASSWORD: "${DOCCONNECT_ADMIN_PASSWORD:-}"
       ENABLED_FEATURES: "${ENABLED_FEATURES:-waitlist,video_consults,doctor_self_serve_onboarding}"
       SENTRY_DSN: "${SENTRY_DSN:-}"
       HMS_ACCESS_KEY: "${HMS_ACCESS_KEY:-}"

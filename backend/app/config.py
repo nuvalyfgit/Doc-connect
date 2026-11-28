@@ -1,7 +1,7 @@
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Environments that only ever hold throwaway data. Everything else is "protected":
@@ -17,7 +17,16 @@ class Settings(BaseSettings):
     # Both paths are listed so the backend finds it whether it is started from the
     # repo root or from backend/; the later entry wins if both exist. Inside Docker
     # neither file is present and Compose passes the variables directly.
-    model_config = SettingsConfigDict(env_file=("../.env", ".env"), env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=("../.env", ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+        # Aliased fields (the DOCCONNECT_ADMIN_* bootstrap values) stay settable by their
+        # field name too. Without this, `Settings(admin_bootstrap_password=...)` is
+        # accepted and then silently ignored, which is a quiet way for a check that
+        # depends on it to never fire.
+        populate_by_name=True,
+    )
 
     app_name: str = "DocConnect API"
     # development | test | demo | staging | production
@@ -173,6 +182,26 @@ class Settings(BaseSettings):
 
     # All clinic times are stored as local wall-clock time in this zone.
     timezone: str = "Asia/Kolkata"
+
+    # ---------------------------------------------------------------- bootstrap only
+    #
+    # The first platform administrator, read by `python -m app.create_admin`. These are
+    # NOT runtime configuration -- nothing on the serving path reads them, and the
+    # account they create lives in the database with only its hash stored.
+    #
+    # They are here rather than read straight from os.environ so that `.env` is the one
+    # place every value comes from. Without this, putting the password in `.env` worked
+    # inside Docker (Compose injects it) and silently prompted anywhere else, which is
+    # the sort of difference that wastes an afternoon.
+    #
+    # Aliased so the variable names stay DOCCONNECT_ADMIN_*: an unprefixed ADMIN_PASSWORD
+    # is the kind of name that collides with something else in a shared environment.
+    #
+    # Once the administrator exists these have no further purpose, and the app refuses to
+    # boot a protected environment that still carries the password (see main.py).
+    admin_bootstrap_email: str = Field(default="", validation_alias="DOCCONNECT_ADMIN_EMAIL")
+    admin_bootstrap_name: str = Field(default="", validation_alias="DOCCONNECT_ADMIN_NAME")
+    admin_bootstrap_password: str = Field(default="", validation_alias="DOCCONNECT_ADMIN_PASSWORD")
 
     @field_validator("database_url")
     @classmethod

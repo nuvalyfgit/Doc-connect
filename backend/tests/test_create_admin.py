@@ -146,3 +146,82 @@ async def test_creates_a_clinic_admin_scoped_to_its_clinic(db_ready, password):
         user = await db.get(User, user_id)
         assert user.role is Role.clinic_admin
         assert user.clinic_id == clinic_id
+
+
+# ---------------------------------------------------- bootstrap values from .env
+
+
+class TestBootstrapFromEnv:
+    """The three DOCCONNECT_ADMIN_* values may live in `.env` like everything else.
+
+    The trap this closes: `create_admin` used to read `os.environ` only. Inside Docker
+    that works, because Compose injects the variables — but running the same command
+    outside Docker silently fell through to an interactive prompt, because `.env` is
+    read by pydantic-settings and nothing else. Same file, same command, different
+    behaviour.
+    """
+
+    async def test_the_environment_beats_the_env_file(self, monkeypatch):
+        """So a one-off `DOCCONNECT_ADMIN_PASSWORD=... python -m app.create_admin`
+        always wins over whatever the file happens to say."""
+        from app.config import Settings, get_settings
+        from app.create_admin import bootstrap_value
+
+        monkeypatch.setattr(get_settings, "__wrapped__", lambda: Settings(), raising=False)
+        monkeypatch.setenv("DOCCONNECT_ADMIN_EMAIL", "inline@example.com")
+        assert bootstrap_value("DOCCONNECT_ADMIN_EMAIL", "admin_bootstrap_email") == "inline@example.com"
+
+    async def test_the_env_file_is_used_when_the_environment_is_empty(self, monkeypatch):
+        from app.create_admin import bootstrap_value
+
+        monkeypatch.delenv("DOCCONNECT_ADMIN_NAME", raising=False)
+        # Stand in for a value loaded from `.env`.
+        import app.config as config
+
+        cached = config.get_settings()
+        monkeypatch.setattr(cached, "admin_bootstrap_name", "From Dot Env")
+        assert bootstrap_value("DOCCONNECT_ADMIN_NAME", "admin_bootstrap_name") == "From Dot Env"
+
+    async def test_missing_values_are_refused_with_a_message_naming_the_variable(self, monkeypatch):
+        """`--email` is no longer required, so the failure has to say where to put it."""
+        import app.config as config
+        from app.create_admin import resolve_identity
+
+        for var in ("DOCCONNECT_ADMIN_EMAIL", "DOCCONNECT_ADMIN_NAME"):
+            monkeypatch.delenv(var, raising=False)
+        cached = config.get_settings()
+        monkeypatch.setattr(cached, "admin_bootstrap_email", "")
+        monkeypatch.setattr(cached, "admin_bootstrap_name", "")
+
+        with pytest.raises(Problem, match="DOCCONNECT_ADMIN_EMAIL"):
+            resolve_identity(None, None)
+        with pytest.raises(Problem, match="DOCCONNECT_ADMIN_NAME"):
+            resolve_identity("someone@example.com", None)
+
+    @pytest.mark.critical
+    async def test_the_alias_keeps_the_documented_variable_names(self):
+        """The settings fields are aliased so the variables stay DOCCONNECT_ADMIN_*.
+        If an alias is ever dropped, every deployment's `.env` stops being read and the
+        bootstrap silently falls back to prompting."""
+        import os
+
+        from app.config import Settings
+
+        env = {
+            "DOCCONNECT_ADMIN_EMAIL": "alias@example.com",
+            "DOCCONNECT_ADMIN_NAME": "Alias Check",
+            "DOCCONNECT_ADMIN_PASSWORD": "Str0ng-Passw0rd!2026",
+        }
+        old = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            s = Settings()
+            assert s.admin_bootstrap_email == "alias@example.com"
+            assert s.admin_bootstrap_name == "Alias Check"
+            assert s.admin_bootstrap_password == "Str0ng-Passw0rd!2026"
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
