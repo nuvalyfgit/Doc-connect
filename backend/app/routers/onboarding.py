@@ -9,8 +9,8 @@ import re
 import secrets
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import selectinload
@@ -34,11 +34,11 @@ from app.models import (
     WorkplaceKind,
     WorkplaceStatus,
 )
-from app.routers.auth import _set_cookie
+from app.routers.auth import start_session
 from app.schemas import OtpRequestIn, OtpVerifyIn
-from app.security import create_access_token, hash_password
+from app.security import hash_password
 from app.serializers import iso, user_out
-from app.services import consent, otp, registry
+from app.services import consent, features, otp, registry, storage
 from app.services import verification as v
 from app.services.audit import audit
 from app.services.booking import unique_doctor_slug
@@ -89,22 +89,40 @@ async def otp_request(body: OtpRequestIn, db: DB):
 
 
 @router.post("/auth/doctor/otp/verify")
-async def otp_verify(body: OtpVerifyIn, response: Response, db: DB):
+async def otp_verify(body: OtpVerifyIn, request: Request, response: Response, db: DB):
     phone = otp.normalise_phone(body.phone)
     await otp.check_code(db, phone, body.code)
     user = await otp.user_by_phone(db, phone)
     if user and user.role != Role.doctor:
         await db.commit()
-        raise HTTPException(403, "This number belongs to a patient or clinic account. Doctors need their own number.")
+        raise HTTPException(
+            403, "This number belongs to a patient or clinic account. Doctors need their own number."
+        )
     if user and not user.is_active:
         await db.commit()
         raise HTTPException(403, "This account is disabled")
     if not user:
-        user = User(email=f"{phone[-10:]}@phone.docconnect.invalid", phone=phone, full_name="New doctor",
-                    password_hash=hash_password(secrets.token_urlsafe(24)), role=Role.doctor)
+        # Gated here rather than at the OTP step, so an existing doctor can always sign
+        # in: turning self-serve off means "no new accounts from this number", not
+        # "nobody gets in". With it off, an administrator creates the doctor first and
+        # this same number then logs in normally.
+        if not features.enabled("doctor_self_serve_onboarding"):
+            await db.commit()
+            raise HTTPException(
+                403,
+                "We're onboarding doctors by invitation at the moment. "
+                "Ask the clinic you work with to add you, or write to us.",
+            )
+        user = User(
+            email=f"{phone[-10:]}@phone.docconnect.invalid",
+            phone=phone,
+            full_name="New doctor",
+            password_hash=hash_password(secrets.token_urlsafe(24)),
+            role=Role.doctor,
+        )
         db.add(user)
     await db.commit()
-    _set_cookie(response, "doctor", create_access_token(user.id, user.role.value, "doctor"))
+    await start_session(db, user, "doctor", request, response)
     doctor = await db.scalar(select(Doctor).where(Doctor.user_id == user.id))
     live = doctor and doctor.verification_status == VerificationStatus.verified
     return {"user": user_out(user), "next": "/doctor" if live else "/doctor/onboarding"}
@@ -116,8 +134,16 @@ async def otp_verify(body: OtpVerifyIn, response: Response, db: DB):
 @router.get("/verification/options")
 async def options():
     return {
-        "systems": [{"value": k, "label": s["label"], "register": s["register"], "degree": s["degree"],
-                     "councils": v.councils(k)} for k, s in v.SYSTEMS.items()],
+        "systems": [
+            {
+                "value": k,
+                "label": s["label"],
+                "register": s["register"],
+                "degree": s["degree"],
+                "councils": v.councils(k),
+            }
+            for k, s in v.SYSTEMS.items()
+        ],
         "states": v.STATES,
     }
 
@@ -139,44 +165,97 @@ async def ogd_search(db: DB, q: str = "", state: str = "", district: str = "", p
         return 1.0 if ql in r.name.lower() else difflib.SequenceMatcher(None, ql, r.name.lower()).ratio()
 
     ranked = sorted(rows, key=score, reverse=True) if ql else rows
-    return [{"id": r.id, "name": r.name, "address": r.address, "district": r.district, "state": r.state, "pincode": r.pincode}
-            for r in ranked[:8] if not ql or score(r) >= 0.45]
+    return [
+        {
+            "id": r.id,
+            "name": r.name,
+            "address": r.address,
+            "district": r.district,
+            "state": r.state,
+            "pincode": r.pincode,
+        }
+        for r in ranked[:8]
+        if not ql or score(r) >= 0.45
+    ]
 
 
 # ---------------------------------------------------------------- state
 
 
 async def _doctor(db, user: User) -> Doctor | None:
-    return await db.scalar(select(Doctor).where(Doctor.user_id == user.id)
-                           .options(selectinload(Doctor.specialty), selectinload(Doctor.user))
-                           .execution_options(populate_existing=True))
+    return await db.scalar(
+        select(Doctor)
+        .where(Doctor.user_id == user.id)
+        .options(selectinload(Doctor.specialty), selectinload(Doctor.user))
+        .execution_options(populate_existing=True)
+    )
 
 
 async def _workplaces(db, doctor_id: int) -> list[Workplace]:
-    return list(await db.scalars(
-        select(Workplace).where(Workplace.doctor_id == doctor_id)
-        .options(selectinload(Workplace.clinic), selectinload(Workplace.practice).selectinload(Practice.rules))
-        .order_by(Workplace.id).execution_options(populate_existing=True)))
+    return list(
+        await db.scalars(
+            select(Workplace)
+            .where(Workplace.doctor_id == doctor_id)
+            .options(
+                selectinload(Workplace.clinic), selectinload(Workplace.practice).selectinload(Practice.rules)
+            )
+            .order_by(Workplace.id)
+            .execution_options(populate_existing=True)
+        )
+    )
 
 
 async def _docs(db, doctor_id: int) -> list[DoctorDocument]:
-    return list(await db.scalars(select(DoctorDocument).where(DoctorDocument.doctor_id == doctor_id).order_by(DoctorDocument.id)))
+    return list(
+        await db.scalars(
+            select(DoctorDocument).where(DoctorDocument.doctor_id == doctor_id).order_by(DoctorDocument.id)
+        )
+    )
 
 
 def workplace_out(w: Workplace, docs: list[DoctorDocument]) -> dict:
     p = w.practice
     return {
-        "id": w.id, "kind": w.kind.value, "status": w.status.value, "note": w.note,
-        "state": w.state, "district": w.district, "pincode": w.pincode, "rohini_id": w.rohini_id,
-        "ogd_hospital_id": w.ogd_hospital_id, "reception_phone": w.reception_phone, "reception_email": w.reception_email,
-        "confirm_status": w.confirm_status, "confirm_expires_at": iso(w.confirm_expires_at), "confirmed_via": w.confirmed_via,
-        "sends_left": max(0, v.MAX_SENDS - w.confirm_sends), "dev_link": w.dev_link, "bookable": v.facility_ok(w),
+        "id": w.id,
+        "kind": w.kind.value,
+        "status": w.status.value,
+        "note": w.note,
+        "state": w.state,
+        "district": w.district,
+        "pincode": w.pincode,
+        "rohini_id": w.rohini_id,
+        "ogd_hospital_id": w.ogd_hospital_id,
+        "reception_phone": w.reception_phone,
+        "reception_email": w.reception_email,
+        "confirm_status": w.confirm_status,
+        "confirm_expires_at": iso(w.confirm_expires_at),
+        "confirmed_via": w.confirmed_via,
+        "sends_left": max(0, v.MAX_SENDS - w.confirm_sends),
+        "dev_link": w.dev_link,
+        "bookable": v.facility_ok(w),
         "documents": [v.doc_out(d) for d in docs if d.workplace_id == w.id],
-        "clinic": {"id": w.clinic.id, "name": w.clinic.name, "address": w.clinic.address, "locality": w.clinic.locality,
-                   "city": w.clinic.city, "phone": w.clinic.phone},
-        "practice": {"id": p.id, "fee": p.fee, "slot_minutes": p.slot_minutes, "is_active": p.is_active,
-                     "rules": [{"weekday": r.weekday, "start_time": r.start_time.strftime("%H:%M"), "end_time": r.end_time.strftime("%H:%M")}
-                               for r in sorted(p.rules, key=lambda r: (r.weekday, r.start_time))]},
+        "clinic": {
+            "id": w.clinic.id,
+            "name": w.clinic.name,
+            "address": w.clinic.address,
+            "locality": w.clinic.locality,
+            "city": w.clinic.city,
+            "phone": w.clinic.phone,
+        },
+        "practice": {
+            "id": p.id,
+            "fee": p.fee,
+            "slot_minutes": p.slot_minutes,
+            "is_active": p.is_active,
+            "rules": [
+                {
+                    "weekday": r.weekday,
+                    "start_time": r.start_time.strftime("%H:%M"),
+                    "end_time": r.end_time.strftime("%H:%M"),
+                }
+                for r in sorted(p.rules, key=lambda r: (r.weekday, r.start_time))
+            ],
+        },
     }
 
 
@@ -192,7 +271,9 @@ def _missing(d: Doctor | None, wps: list[Workplace], docs: list[DoctorDocument])
     if d.profile_status == "needs_info":
         if d.digilocker_unavailable:
             if not {"state_cert", "degree_cert"} <= kinds:
-                out.append(f"Upload your State Registration Certificate and {v.SYSTEMS[d.system_of_medicine]['degree']} degree certificate")
+                out.append(
+                    f"Upload your State Registration Certificate and {v.SYSTEMS[d.system_of_medicine]['degree']} degree certificate"
+                )
         elif "digilocker_cert" not in kinds:
             out.append("Upload your DigiLocker-verified State Council Registration Certificate")
     if not wps:
@@ -221,19 +302,35 @@ async def onboarding_state(user: DoctorUser, db: DB):
     profile = (d.profile_status or "draft") if d else "draft"
     return {
         "status": d.verification_status.value if d else "onboarding",
-        "profile": {"status": profile, "note": d.profile_note if d else None, "system": d.system_of_medicine if d else None,
-                    "digilocker_unavailable": bool(d and d.digilocker_unavailable),
-                    "digilocker_prompt": v.DIGILOCKER_PROMPT if profile == "needs_info" else None,
-                    "appealed": bool(d and d.appealed_at), "appeal_note": d.appeal_note if d else None},
+        "profile": {
+            "status": profile,
+            "note": d.profile_note if d else None,
+            "system": d.system_of_medicine if d else None,
+            "digilocker_unavailable": bool(d and d.digilocker_unavailable),
+            "digilocker_prompt": v.DIGILOCKER_PROMPT if profile == "needs_info" else None,
+            "appealed": bool(d and d.appealed_at),
+            "appeal_note": d.appeal_note if d else None,
+        },
         "editable": profile in ("draft", "needs_info", "rejected", "verified"),
         "registry_mode": registry.mode(),
         "phone": user.phone,
-        "identity": None if not d else {
-            "full_name": user.full_name, "email": None if user.email.endswith(".invalid") else user.email,
-            "system_of_medicine": d.system_of_medicine, "specialty_id": d.specialty_id, "specialty": d.specialty.name,
-            "title": d.title, "registration_no": d.registration_no, "council": d.council,
-            "registration_year": d.registration_year, "experience_years": d.experience_years, "gender": d.gender,
-            "languages": d.languages or [], "bio": d.bio},
+        "identity": None
+        if not d
+        else {
+            "full_name": user.full_name,
+            "email": None if user.email.endswith(".invalid") else user.email,
+            "system_of_medicine": d.system_of_medicine,
+            "specialty_id": d.specialty_id,
+            "specialty": d.specialty.name,
+            "title": d.title,
+            "registration_no": d.registration_no,
+            "council": d.council,
+            "registration_year": d.registration_year,
+            "experience_years": d.experience_years,
+            "gender": d.gender,
+            "languages": d.languages or [],
+            "bio": d.bio,
+        },
         # Government IDs are visible to admins only, so the doctor gets no link to it.
         "documents": [v.doc_out(x, with_url=x.kind != "gov_id") for x in docs if x.workplace_id is None],
         "workplaces": [workplace_out(w, docs) for w in wps],
@@ -262,14 +359,25 @@ async def _specialty_for(db, system: str, specialty_id: int | None) -> int:
 async def save_identity(body: IdentityIn, user: DoctorUser, db: DB):
     d = await _doctor(db, user)
     if d and d.profile_status in ("in_review", "suspended"):
-        raise HTTPException(409, "Your profile is locked while it's being reviewed" if d.profile_status == "in_review" else "Your account is suspended")
+        raise HTTPException(
+            409,
+            "Your profile is locked while it's being reviewed"
+            if d.profile_status == "in_review"
+            else "Your account is suspended",
+        )
     if body.council not in v.councils(body.system_of_medicine):
         raise HTTPException(422, "Pick your council from the list")
     spec = await _specialty_for(db, body.system_of_medicine, body.specialty_id)
     reg = body.registration_no.strip().upper()
     others = select(Doctor.id).where(Doctor.user_id != user.id)
-    if await db.scalar(others.where(func.upper(Doctor.registration_no) == reg, func.lower(Doctor.council) == body.council.lower())):
-        raise HTTPException(409, "This registration number is already linked to another account. Our team will look into it.")
+    if await db.scalar(
+        others.where(
+            func.upper(Doctor.registration_no) == reg, func.lower(Doctor.council) == body.council.lower()
+        )
+    ):
+        raise HTTPException(
+            409, "This registration number is already linked to another account. Our team will look into it."
+        )
     if body.email:
         email = body.email.strip().lower()
         if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
@@ -280,14 +388,27 @@ async def save_identity(body: IdentityIn, user: DoctorUser, db: DB):
     user.full_name = "Dr. " + re.sub(r"^(dr\.?\s+)", "", body.full_name.strip(), flags=re.I)
 
     if not d:
-        d = Doctor(user_id=user.id, slug=await unique_doctor_slug(db, user.full_name), specialty_id=spec, registration_no=reg,
-                   council=body.council, verification_status=VerificationStatus.onboarding, profile_status="draft")
+        d = Doctor(
+            user_id=user.id,
+            slug=await unique_doctor_slug(db, user.full_name),
+            specialty_id=spec,
+            registration_no=reg,
+            council=body.council,
+            verification_status=VerificationStatus.onboarding,
+            profile_status="draft",
+        )
         db.add(d)
         await db.flush()
     # Re-check trigger: a verified doctor who changes council or registration ID goes back to review.
     if d.profile_status == "verified" and (reg != d.registration_no or body.council != d.council):
-        await audit(db, user.id, "doctor.registration_changed", "doctor", d.id,
-                    {"from": f"{d.council} {d.registration_no}", "to": f"{body.council} {reg}"})
+        await audit(
+            db,
+            user.id,
+            "doctor.registration_changed",
+            "doctor",
+            d.id,
+            {"from": f"{d.council} {d.registration_no}", "to": f"{body.council} {reg}"},
+        )
         d.profile_status = "in_review"
         d.registry_result = None
         d.profile_note = "You changed your registration details, so we're checking them again."
@@ -303,21 +424,42 @@ async def save_identity(body: IdentityIn, user: DoctorUser, db: DB):
     d.bio = body.bio.strip()
     d.identity_method = "manual"
     await v.refresh_badge(db, d)
-    await audit(db, user.id, "doctor.profile", "doctor", d.id, {"system": body.system_of_medicine, "registration_no": reg, "council": body.council})
+    await audit(
+        db,
+        user.id,
+        "doctor.profile",
+        "doctor",
+        d.id,
+        {"system": body.system_of_medicine, "registration_no": reg, "council": body.council},
+    )
     await db.commit()
     return await onboarding_state(user, db)
 
 
 @router.post("/doctor/onboarding/documents", status_code=201)
-async def upload_document(user: DoctorUser, db: DB, kind: str = Form(...), workplace_id: int | None = Form(None),
-                          file: UploadFile = File(...)):
+async def upload_document(
+    user: DoctorUser,
+    db: DB,
+    kind: str = Form(...),
+    workplace_id: int | None = Form(None),
+    file: UploadFile = File(...),
+):
     d = await _doctor(db, user)
     if not d:
         raise HTTPException(409, "Fill in your profile first")
-    if workplace_id is not None and not await db.scalar(select(Workplace.id).where(Workplace.id == workplace_id, Workplace.doctor_id == d.id)):
+    if workplace_id is not None and not await db.scalar(
+        select(Workplace.id).where(Workplace.id == workplace_id, Workplace.doctor_id == d.id)
+    ):
         raise HTTPException(404, "Facility not found")
     doc = await v.save_upload(db, d.id, kind, file, workplace_id)
-    await audit(db, user.id, "document.upload", "doctor", d.id, {"kind": kind, "workplace_id": workplace_id, "file": doc.filename})
+    await audit(
+        db,
+        user.id,
+        "document.upload",
+        "doctor",
+        d.id,
+        {"kind": kind, "workplace_id": workplace_id, "file": doc.filename},
+    )
     await db.commit()
     return await onboarding_state(user, db)
 
@@ -351,7 +493,10 @@ async def add_workplace(body: FacilityIn, user: DoctorUser, db: DB):
     phone = otp.normalise_phone(body.reception_phone) if body.reception_phone else None
     email = (body.reception_email or "").strip().lower() or None
     if not phone and not email:
-        raise HTTPException(422, "Add the reception or admin phone number or email. We send them a link to confirm you work there.")
+        raise HTTPException(
+            422,
+            "Add the reception or admin phone number or email. We send them a link to confirm you work there.",
+        )
     if phone and user.phone and phone[-10:] == user.phone[-10:]:
         raise HTTPException(422, "Use the facility's reception number, not your own phone")
     ogd = None
@@ -363,24 +508,48 @@ async def add_workplace(body: FacilityIn, user: DoctorUser, db: DB):
     if any(w.clinic.name.lower() == name.lower() and w.pincode == body.pincode for w in wps):
         raise HTTPException(409, "You've already added this facility")
 
-    clinic = Clinic(name=name, address=body.address.strip(), locality=body.locality.strip() or body.district.strip(),
-                    city=body.district.strip(), phone=phone, is_active=False)
+    clinic = Clinic(
+        name=name,
+        address=body.address.strip(),
+        locality=body.locality.strip() or body.district.strip(),
+        city=body.district.strip(),
+        phone=phone,
+        is_active=False,
+    )
     db.add(clinic)
     await db.flush()
-    practice = Practice(doctor_id=d.id, clinic_id=clinic.id, mode=ConsultMode.in_clinic, fee=0, slot_minutes=15, is_active=False)
+    practice = Practice(
+        doctor_id=d.id,
+        clinic_id=clinic.id,
+        mode=ConsultMode.in_clinic,
+        fee=0,
+        slot_minutes=15,
+        is_active=False,
+    )
     db.add(practice)
     await db.flush()
     # A public hospital picked from the OGD list needs no further facility check (gate II).
-    w = Workplace(doctor_id=d.id, kind=WorkplaceKind(body.kind), clinic_id=clinic.id, practice_id=practice.id,
-                  state=body.state, district=body.district.strip(), pincode=body.pincode,
-                  rohini_id=(body.rohini_id or "").strip() or None, ogd_hospital_id=ogd.id if ogd else None,
-                  reception_phone=phone, reception_email=email,
-                  status=WorkplaceStatus.verified if ogd else WorkplaceStatus.in_review)
+    w = Workplace(
+        doctor_id=d.id,
+        kind=WorkplaceKind(body.kind),
+        clinic_id=clinic.id,
+        practice_id=practice.id,
+        state=body.state,
+        district=body.district.strip(),
+        pincode=body.pincode,
+        rohini_id=(body.rohini_id or "").strip() or None,
+        ogd_hospital_id=ogd.id if ogd else None,
+        reception_phone=phone,
+        reception_email=email,
+        status=WorkplaceStatus.verified if ogd else WorkplaceStatus.in_review,
+    )
     w.clinic = clinic
     db.add(w)
     await db.flush()
     await v.send_confirmation(db, w, d, user.full_name)  # gate III is never skipped
-    await audit(db, user.id, "facility.add", "workplace", w.id, {"kind": body.kind, "name": name, "ogd": bool(ogd)})
+    await audit(
+        db, user.id, "facility.add", "workplace", w.id, {"kind": body.kind, "name": name, "ogd": bool(ogd)}
+    )
     await db.commit()
     return await onboarding_state(user, db)
 
@@ -388,8 +557,11 @@ async def add_workplace(body: FacilityIn, user: DoctorUser, db: DB):
 @router.post("/doctor/onboarding/workplaces/{workplace_id}/resend")
 async def resend_link(workplace_id: int, user: DoctorUser, db: DB):
     d = await _doctor(db, user)
-    w = await db.scalar(select(Workplace).where(Workplace.id == workplace_id, Workplace.doctor_id == (d.id if d else -1))
-                        .options(selectinload(Workplace.clinic)))
+    w = await db.scalar(
+        select(Workplace)
+        .where(Workplace.id == workplace_id, Workplace.doctor_id == (d.id if d else -1))
+        .options(selectinload(Workplace.clinic))
+    )
     if not w:
         raise HTTPException(404, "Facility not found")
     if w.confirm_status == "approved":
@@ -402,7 +574,9 @@ async def resend_link(workplace_id: int, user: DoctorUser, db: DB):
 @router.delete("/doctor/onboarding/workplaces/{workplace_id}")
 async def remove_workplace(workplace_id: int, user: DoctorUser, db: DB):
     d = await _doctor(db, user)
-    w = await db.scalar(select(Workplace).where(Workplace.id == workplace_id, Workplace.doctor_id == (d.id if d else -1)))
+    w = await db.scalar(
+        select(Workplace).where(Workplace.id == workplace_id, Workplace.doctor_id == (d.id if d else -1))
+    )
     if not w:
         raise HTTPException(404, "Facility not found")
     if await db.scalar(select(Appointment.id).where(Appointment.practice_id == w.practice_id)):
@@ -414,7 +588,11 @@ async def remove_workplace(workplace_id: int, user: DoctorUser, db: DB):
     await db.execute(delete(ScheduleRule).where(ScheduleRule.practice_id == practice_id))
     await db.execute(delete(Practice).where(Practice.id == practice_id))
     clinic = await db.get(Clinic, clinic_id)
-    if clinic and not clinic.is_active and not await db.scalar(select(Practice.id).where(Practice.clinic_id == clinic_id)):
+    if (
+        clinic
+        and not clinic.is_active
+        and not await db.scalar(select(Practice.id).where(Practice.clinic_id == clinic_id))
+    ):
         await db.delete(clinic)
     await v.refresh_badge(db, d)
     await db.commit()
@@ -432,7 +610,9 @@ async def submit(user: DoctorUser, db: DB):
     wps = await _workplaces(db, d.id)
     missing = _missing(d, wps, await _docs(db, d.id))
     if missing:
-        raise HTTPException(422, "Before you submit: " + "; ".join(m[0].lower() + m[1:] for m in missing) + ".")
+        raise HTTPException(
+            422, "Before you submit: " + "; ".join(m[0].lower() + m[1:] for m in missing) + "."
+        )
     if d.profile_status != "verified":
         d.profile_status = "in_review"
     d.submitted_at = now_local()
@@ -474,11 +654,18 @@ async def confirm_view(token: str, db: DB):
         raise HTTPException(404, "This link isn't valid or has already been used")
     d = await db.scalar(select(Doctor).where(Doctor.id == w.doctor_id).options(selectinload(Doctor.user)))
     clinic = await db.get(Clinic, w.clinic_id)
-    photo = await db.scalar(select(DoctorDocument).where(DoctorDocument.doctor_id == d.id, DoctorDocument.kind == "photo"))
+    photo = await db.scalar(
+        select(DoctorDocument).where(DoctorDocument.doctor_id == d.id, DoctorDocument.kind == "photo")
+    )
     expired = w.confirm_expires_at and w.confirm_expires_at < now_local()
-    return {"doctor": d.user.full_name, "registration_no": d.registration_no, "council": d.council,
-            "photo": v.signed_url(photo) if photo else None, "facility": clinic.name,
-            "status": "expired" if expired else w.confirm_status}
+    return {
+        "doctor": d.user.full_name,
+        "registration_no": d.registration_no,
+        "council": d.council,
+        "photo": v.signed_url(photo) if photo else None,
+        "facility": clinic.name,
+        "status": "expired" if expired else w.confirm_status,
+    }
 
 
 @router.post("/workplace-confirm/{token}")
@@ -502,23 +689,48 @@ async def confirm_decide(token: str, body: dict, db: DB):
     await v.refresh_badge(db, d)
     await audit(db, None, f"facility.reception_{decision}", "workplace", w.id)
     clinic = await db.get(Clinic, w.clinic_id)
-    await notify(db, d.user_id, "verified" if decision == "approve" else "back",
-                 f"{clinic.name} {'confirmed' if decision == 'approve' else 'did not confirm'} you work there",
-                 "" if decision == "approve" else "Check with the facility, or contact our team.", "/doctor/onboarding")
+    await notify(
+        db,
+        d.user_id,
+        "verified" if decision == "approve" else "back",
+        f"{clinic.name} {'confirmed' if decision == 'approve' else 'did not confirm'} you work there",
+        "" if decision == "approve" else "Check with the facility, or contact our team.",
+        "/doctor/onboarding",
+    )
     await db.commit()
     return {"status": w.confirm_status}
 
 
 @router.get("/files/{doc_id}")
 async def get_file(doc_id: int, exp: int, sig: str, db: DB):
-    """Private documents, only through a short-lived signed link."""
+    """Private documents, only through a short-lived signed link.
+
+    With object storage the request is redirected to an equally short-lived presigned
+    URL so the bytes never travel through this process (task P0-12). On local disk the
+    file is streamed directly.
+    """
     if not v.check_signature(doc_id, exp, sig):
         raise HTTPException(403, "This link has expired")
     doc = await db.get(DoctorDocument, doc_id)
-    if not doc or not v.file_path(doc).exists():
+    if not doc:
         raise HTTPException(404, "File not found")
-    return FileResponse(v.file_path(doc), media_type=doc.content_type, filename=doc.filename,
-                        headers={"Cache-Control": "private, no-store"}, content_disposition_type="inline")
+
+    private = {"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"}
+
+    signed = await storage.direct_url(doc.storage_key, doc.filename)
+    if signed:
+        # 307 keeps the method; the target expires on its own schedule.
+        return RedirectResponse(signed, status_code=307, headers=private)
+
+    if not v.file_path(doc).exists():
+        raise HTTPException(404, "File not found")
+    return FileResponse(
+        v.file_path(doc),
+        media_type=doc.content_type,
+        filename=doc.filename,
+        headers=private,
+        content_disposition_type="inline",
+    )
 
 
 # ---------------------------------------------------------------- doctor inbox

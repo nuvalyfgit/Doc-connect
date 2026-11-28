@@ -1,0 +1,229 @@
+# DocConnect — full local stack (development, hot reload).
+#
+# Credentials come from the single root `.env`, which Compose loads automatically;
+# `.env.example` is the template. Every value here has a development default, so
+# `docker compose up -d` works before you have written a .env at all — and once you
+# do, development and production share the same passwords from the same file.
+#
+# The flags that differ between environments (ENVIRONMENT, COOKIE_SECURE,
+# OTP_DEV_ECHO) stay here rather than in .env: they are facts about *this*
+# environment, and a single shared value would be wrong for production.
+#
+#   docker compose up -d --build        start everything
+#   docker compose --profile seed run --rm seed    load demo data (one-off)
+#   docker compose logs -f backend      follow the API
+#   docker compose down                 stop (keeps data)
+#   docker compose down -v              stop and wipe the database
+#
+# Frontend  http://localhost:3000
+# API docs  http://localhost:8000/docs
+#
+# The browser only ever talks to localhost:3000; Next.js proxies /api/* to the backend
+# service, so auth cookies stay first-party exactly as they do in production.
+#
+# NOTE: the seeder is a separate one-off profile, never part of a start command.
+# app/seed.py calls drop_all() — see task P0-01 for why that must never run on boot.
+
+name: docconnect
+
+services:
+  postgres:
+    image: postgis/postgis:16-3.4
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-docconnect}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-docconnect}"
+      POSTGRES_DB: "${POSTGRES_DB:-docconnect}"
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-docconnect} -d ${POSTGRES_DB:-docconnect}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - "${REDIS_PASSWORD:-devredis}"
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"${REDIS_PASSWORD:-devredis}\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: ./backend
+      target: dev
+    environment:
+      ENVIRONMENT: development
+      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-docconnect}:${POSTGRES_PASSWORD:-docconnect}@postgres:5432/${POSTGRES_DB:-docconnect}"
+      # Falls back to the public dev key, which startup_checks refuses outside
+      # development — so a real JWT_SECRET in .env is used here too if you set one.
+      JWT_SECRET: "${JWT_SECRET:-dev-only-secret-change-me-0123456789abcdef}"
+      COOKIE_SECURE: "false"
+      TIMEZONE: "${TIMEZONE:-Asia/Kolkata}"
+      CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
+      # Off here too: the dev stack runs the same `alembic upgrade head` as production,
+      # so a broken migration is caught on a laptop instead of in a deploy (P0-05, P0-10).
+      AUTO_CREATE_TABLES: "false"
+      OTP_DEV_ECHO: "true"         # dev only; returns the OTP in the response (task P0-05)
+      REMINDERS_ENABLED: "${REMINDERS_ENABLED:-true}"
+      # Background work runs in the `worker` service, as it does in production
+      # (task P1-13). The API stays request/response only.
+      RUN_BACKGROUND_JOBS: "false"
+      UPLOAD_DIR: /app/uploads
+      UPLOADS_PERSISTENT: "true"
+      MARKETPLACE_COMMISSION_PCT: "${MARKETPLACE_COMMISSION_PCT:-10}"
+      ENABLED_FEATURES: "${ENABLED_FEATURES:-waitlist,video_consults,doctor_self_serve_onboarding}"
+      SENTRY_DSN: "${SENTRY_DSN:-}"
+      HMS_ACCESS_KEY: "${HMS_ACCESS_KEY:-}"
+      HMS_SECRET: "${HMS_SECRET:-}"
+      HMS_TEMPLATE_ID: "${HMS_TEMPLATE_ID:-}"
+      HMS_SUBDOMAIN: "${HMS_SUBDOMAIN:-}"
+      HMS_ROLE_DOCTOR: "${HMS_ROLE_DOCTOR:-host}"
+      HMS_ROLE_PATIENT: "${HMS_ROLE_PATIENT:-guest}"
+      EMR_WEBHOOK_URL: "${EMR_WEBHOOK_URL:-}"
+      EMR_WEBHOOK_SECRET: "${EMR_WEBHOOK_SECRET:-}"
+      # Shared rate-limit counters (tasks P0-08, P0-29).
+      REDIS_URL: "redis://:${REDIS_PASSWORD:-devredis}@redis:6379/0"
+    command: >-
+      sh -c "alembic upgrade head &&
+             exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+    volumes:
+      - ./backend:/app
+      - uploads:/app/uploads
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8000/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      target: dev
+    environment:
+      # Server-side only: the Next.js rewrite target and lib/server-api.ts base URL.
+      API_URL: http://backend:8000
+      NODE_ENV: development
+    volumes:
+      - ./frontend:/app
+      # Keep the image's node_modules and .next — don't let the bind mount shadow them.
+      - /app/node_modules
+      - /app/.next
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      backend:
+        condition: service_started
+    restart: unless-stopped
+
+  # Outbox delivery + visit reminders (task P1-13). Separate from the API so the API can
+  # be scaled freely; docker-compose.dokploy.yml runs it as its own service too.
+  worker:
+    build:
+      context: ./backend
+      target: dev
+    command: ["python", "-m", "app.worker"]
+    environment:
+      ENVIRONMENT: development
+      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-docconnect}:${POSTGRES_PASSWORD:-docconnect}@postgres:5432/${POSTGRES_DB:-docconnect}"
+      TIMEZONE: "${TIMEZONE:-Asia/Kolkata}"
+      REDIS_URL: "redis://:${REDIS_PASSWORD:-devredis}@redis:6379/0"
+      REMINDERS_ENABLED: "${REMINDERS_ENABLED:-true}"
+      AUTO_CREATE_TABLES: "false"
+      UPLOAD_DIR: /app/uploads
+      LOG_LEVEL: INFO
+    volumes:
+      - ./backend:/app
+      - uploads:/app/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      # The API applies migrations on boot, so wait for it rather than racing it.
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # One-off demo data loader. Wipes and recreates everything:
+  #   docker compose --profile seed run --rm seed
+  seed:
+    profiles: ["seed"]
+    build:
+      context: ./backend
+      target: dev
+    environment:
+      ENVIRONMENT: development
+      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-docconnect}:${POSTGRES_PASSWORD:-docconnect}@postgres:5432/${POSTGRES_DB:-docconnect}"
+      TIMEZONE: "${TIMEZONE:-Asia/Kolkata}"
+      DEMO_PASSWORD: "${DEMO_PASSWORD:-Demo@1234}"
+    volumes:
+      - ./backend:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["python", "-m", "app.seed"]
+
+  # Alembic by hand:  docker compose --profile tools run --rm migrate current
+  #                    docker compose --profile tools run --rm migrate revision --autogenerate -m "..."
+  #                    docker compose --profile tools run --rm migrate check
+  migrate:
+    profiles: ["tools"]
+    build:
+      context: ./backend
+      target: dev
+    environment:
+      ENVIRONMENT: development
+      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-docconnect}:${POSTGRES_PASSWORD:-docconnect}@postgres:5432/${POSTGRES_DB:-docconnect}"
+      TIMEZONE: "${TIMEZONE:-Asia/Kolkata}"
+    volumes:
+      - ./backend:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+    entrypoint: ["python", "-m", "alembic"]
+    command: ["current"]
+
+  # Backend test suite against its own SQLite file (tests/conftest.py forces that):
+  #   docker compose --profile test run --rm test
+  test:
+    profiles: ["test"]
+    build:
+      context: ./backend
+      target: dev
+    environment:
+      ENVIRONMENT: test
+      TIMEZONE: "${TIMEZONE:-Asia/Kolkata}"
+    volumes:
+      - ./backend:/app
+    command: ["python", "-m", "pytest", "-q"]
+
+volumes:
+  pgdata:
+  redisdata:
+  uploads:

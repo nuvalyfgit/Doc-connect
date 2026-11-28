@@ -17,6 +17,10 @@ def user_out(u: User) -> dict:
         "full_name": u.full_name,
         "role": u.role.value,
         "clinic_id": u.clinic_id,
+        # Task P0-15. Placeholder addresses from OTP-only signup can never be verified,
+        # so they are reported as such rather than as "pending".
+        "email_verified": u.email_verified_at is not None,
+        "email_placeholder": u.email.endswith(".invalid"),
     }
 
 
@@ -157,7 +161,9 @@ def queue_out(q: QueueState) -> dict:
                 "position": e.position,
                 "eta": iso(e.eta),
                 "undo_until": iso(e.appointment.undo_until),
-                "no_show_from": iso(e.appointment.start_at + NO_SHOW_GRACE) if e.appointment.start_at else None,
+                "no_show_from": iso(e.appointment.start_at + NO_SHOW_GRACE)
+                if e.appointment.start_at
+                else None,
             }
             for e in q.waiting
         ],
@@ -186,5 +192,11 @@ def shared_prescription(rx: Prescription | None, last_shared: dict | None) -> di
     if rx.status == "final":
         return prescription_out(rx)
     if rx.version and last_shared:
-        return {**last_shared, "status": "final", "version": rx.version, "finalized_at": iso(rx.finalized_at), "updated_at": iso(rx.finalized_at)}
+        return {
+            **last_shared,
+            "status": "final",
+            "version": rx.version,
+            "finalized_at": iso(rx.finalized_at),
+            "updated_at": iso(rx.finalized_at),
+        }
     return None

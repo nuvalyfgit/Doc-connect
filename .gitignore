@@ -1,8 +1,10 @@
 # secrets
+# One environment file for every service: .env at the repo root (see .env.example).
+# The real .env never gets committed; the template always does.
 .env
 .env.*
 !.env.example
-
+docs
 # python
 .venv/
 venv/

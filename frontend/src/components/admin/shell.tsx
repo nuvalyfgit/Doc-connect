@@ -3,7 +3,7 @@
 import { useQuery } from "@tanstack/react-query";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Building2, CalendarCheck2, LayoutGrid, LogOut, ScrollText, ShieldCheck, Users } from "lucide-react";
+import { Building2, CalendarCheck2, LayoutGrid, LogOut, ScrollText, ShieldCheck, SlidersHorizontal, Users } from "lucide-react";
 import { cx, Logo, PageLoader } from "@/components/ui";
 import { api } from "@/lib/api";
 import { useLogout, useMe } from "@/lib/session";
@@ -21,11 +21,16 @@ const NAV = [
   { href: "/admin/audit", label: "Audit", icon: ScrollText },
 ];
 
+// Platform-wide, so a clinic admin gets a 403 from the API. Hidden rather than shown
+// and then refused.
+const SUPER_NAV = [{ href: "/admin/settings", label: "Settings", icon: SlidersHorizontal }];
+
 export function AdminShell({ children }: { children: React.ReactNode }) {
   const path = usePathname();
   const { data: me } = useMe("admin", { required: true });
   const { data: admin } = useAdmin();
   const logout = useLogout("admin");
+  const nav = admin?.is_super ? [...NAV, ...SUPER_NAV] : NAV;
 
   return (
     <div className="min-h-dvh" data-panel={admin?.is_super ? "platform" : undefined}>
@@ -34,7 +39,7 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
           <Logo href="/admin" />
           <span className="eyebrow hidden rounded-full bg-ink px-2.5 py-1 !text-[10px] text-lime sm:inline">{admin?.is_super ? "Platform admin" : "Clinic"}</span>
           <nav className="scrollbar-none -mb-px hidden flex-1 items-center gap-1 overflow-x-auto md:flex">
-            {NAV.map((n) => {
+            {nav.map((n) => {
               const active = n.href === "/admin" ? path === "/admin" : path.startsWith(n.href);
               return (
                 <Link key={n.href} href={n.href} className={cx("flex h-16 shrink-0 items-center gap-2 border-b-2 px-3 text-sm font-semibold", active ? "border-brand text-ink" : "border-transparent text-ink-3 hover:text-ink")}>
@@ -52,7 +57,7 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
           </div>
         </div>
         <nav className="scrollbar-none flex gap-1 overflow-x-auto px-3 md:hidden">
-          {NAV.map((n) => (
+          {nav.map((n) => (
             <Link key={n.href} href={n.href} className={cx("shrink-0 rounded-full px-3 py-1.5 text-sm font-semibold", (n.href === "/admin" ? path === "/admin" : path.startsWith(n.href)) ? "bg-ink text-white" : "text-ink-3")}>{n.label}</Link>
           ))}
         </nav>

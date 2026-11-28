@@ -1,0 +1,12 @@
+Alembic migrations (task P0-10).
+
+The database URL comes from app.config via env.py — it is never committed here.
+
+  alembic upgrade head                       apply
+  alembic revision --autogenerate -m "..."   draft from model changes, then READ IT
+  alembic downgrade -1                       step back
+  alembic stamp head                         mark an existing DB as already migrated
+
+Autogenerate is a first draft, not an answer: it does not see data, so any migration
+that changes the meaning of existing rows needs a hand-written backfill (see the
+prescription-defaults migration for an example).

@@ -1,0 +1,214 @@
+# DocConnect — production stack for Dokploy.
+#
+# In Dokploy: Create Service -> Compose, point it at this repository, set the Compose
+# Path to `docker-compose.dokploy.yml`, paste the variables from `.env.example`
+# into the Environment tab, add your domain on the `frontend` service in the Domains
+# tab, and Deploy. Full walkthrough: docs/deploy/dokploy.md
+#
+# Conventions this file follows because Dokploy requires them:
+#   * every service joins the external `dokploy-network`, or they cannot reach each
+#     other and Traefik cannot reach the frontend
+#   * no `container_name` anywhere — it breaks Dokploy's logs and metrics
+#   * `expose` rather than `ports`, so nothing but Traefik can reach these containers
+#   * routing is NOT configured here. Add the domain in Dokploy's Domains tab and it
+#     injects the Traefik labels itself; hand-written labels would then fight with it
+#
+# Only `frontend` is ever public. The browser talks to it and nothing else: Next.js
+# proxies /api/* to the backend over the internal network, which is what keeps the auth
+# cookies first-party and leaves the API with no public surface at all.
+
+services:
+  postgres:
+    image: postgis/postgis:16-3.4
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-docconnect}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set a strong POSTGRES_PASSWORD}"
+      POSTGRES_DB: "${POSTGRES_DB:-docconnect}"
+      # Without this, a restore into a differently-collated cluster can reorder indexes.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Creates pg_trgm, unaccent and postgis on first init. The search migration also
+      # creates pg_trgm itself if it is missing, so this is belt and braces.
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-docconnect} -d ${POSTGRES_DB:-docconnect}"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+    networks: [dokploy-network]
+
+  redis:
+    image: redis:7-alpine
+    # appendonly so the rate-limit counters survive a restart; a password because
+    # everything on dokploy-network can reach it.
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - "${REDIS_PASSWORD:?set a strong REDIS_PASSWORD}"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD}"
+    restart: unless-stopped
+    networks: [dokploy-network]
+
+  backend:
+    build:
+      context: ./backend
+      target: prod
+    # Migrate, then serve. A failed migration fails the deploy and the previous
+    # container keeps serving, which is what you want: better stale than new code
+    # against an unmigrated schema.
+    command:
+      - sh
+      - -c
+      - "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1"
+    environment:
+      ENVIRONMENT: production
+      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-docconnect}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-docconnect}"
+      REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379/0"
+      # Generate with: openssl rand -hex 32
+      JWT_SECRET: "${JWT_SECRET:?JWT_SECRET is required}"
+      CORS_ORIGINS: "${PUBLIC_URL:?PUBLIC_URL is required, e.g. https://docconnect.example.com}"
+      ALLOWED_HOSTS: "${ALLOWED_HOSTS:-}"
+      TIMEZONE: "${TIMEZONE:-Asia/Kolkata}"
+      # The app refuses to boot if any of these is wrong for a protected environment.
+      COOKIE_SECURE: "true"
+      OTP_DEV_ECHO: "false"
+      AUTO_CREATE_TABLES: "false"
+      RUN_BACKGROUND_JOBS: "false"
+      # Verification documents. S3 is preferred; the named volume below is durable on
+      # Dokploy, so UPLOADS_PERSISTENT=true is an honest claim here.
+      UPLOAD_DIR: /app/uploads
+      UPLOADS_PERSISTENT: "${UPLOADS_PERSISTENT:-true}"
+      S3_BUCKET: "${S3_BUCKET:-}"
+      S3_REGION: "${S3_REGION:-ap-south-1}"
+      AWS_ACCESS_KEY_ID: "${AWS_ACCESS_KEY_ID:-}"
+      AWS_SECRET_ACCESS_KEY: "${AWS_SECRET_ACCESS_KEY:-}"
+      MARKETPLACE_COMMISSION_PCT: "${MARKETPLACE_COMMISSION_PCT:-10}"
+      ENABLED_FEATURES: "${ENABLED_FEATURES:-waitlist,doctor_self_serve_onboarding}"
+      LOG_FORMAT: json
+      SENTRY_DSN: "${SENTRY_DSN:-}"
+      RELEASE: "${RELEASE:-}"
+      # Video consults fall back to a built-in test mode when these are empty.
+      HMS_ACCESS_KEY: "${HMS_ACCESS_KEY:-}"
+      HMS_SECRET: "${HMS_SECRET:-}"
+      HMS_TEMPLATE_ID: "${HMS_TEMPLATE_ID:-}"
+      HMS_SUBDOMAIN: "${HMS_SUBDOMAIN:-}"
+      HMS_ROLE_DOCTOR: "${HMS_ROLE_DOCTOR:-host}"
+      HMS_ROLE_PATIENT: "${HMS_ROLE_PATIENT:-guest}"
+      EMR_WEBHOOK_URL: "${EMR_WEBHOOK_URL:-}"
+      EMR_WEBHOOK_SECRET: "${EMR_WEBHOOK_SECRET:-}"
+    volumes:
+      - uploads:/app/uploads
+    expose:
+      - "8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # /api/ready, not /api/health: it checks the database too, so a backend that
+      # cannot reach Postgres is reported unhealthy instead of quietly failing requests.
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8000/api/ready || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 90s
+    restart: unless-stopped
+    networks: [dokploy-network]
+
+  worker:
+    build:
+      context: ./backend
+      target: prod
+    command: ["python", "-m", "app.worker"]
+    environment:
+      ENVIRONMENT: production
+      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-docconnect}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-docconnect}"
+      REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379/0"
+      # Must match the backend: the worker signs EMR webhooks with it.
+      JWT_SECRET: "${JWT_SECRET}"
+      CORS_ORIGINS: "${PUBLIC_URL}"
+      TIMEZONE: "${TIMEZONE:-Asia/Kolkata}"
+      COOKIE_SECURE: "true"
+      OTP_DEV_ECHO: "false"
+      AUTO_CREATE_TABLES: "false"
+      RUN_BACKGROUND_JOBS: "false"
+      UPLOAD_DIR: /app/uploads
+      UPLOADS_PERSISTENT: "${UPLOADS_PERSISTENT:-true}"
+      S3_BUCKET: "${S3_BUCKET:-}"
+      S3_REGION: "${S3_REGION:-ap-south-1}"
+      AWS_ACCESS_KEY_ID: "${AWS_ACCESS_KEY_ID:-}"
+      AWS_SECRET_ACCESS_KEY: "${AWS_SECRET_ACCESS_KEY:-}"
+      REMINDERS_ENABLED: "${REMINDERS_ENABLED:-true}"
+      LOG_FORMAT: json
+      SENTRY_DSN: "${SENTRY_DSN:-}"
+      RELEASE: "${RELEASE:-}"
+      EMR_WEBHOOK_URL: "${EMR_WEBHOOK_URL:-}"
+      EMR_WEBHOOK_SECRET: "${EMR_WEBHOOK_SECRET:-}"
+    volumes:
+      - uploads:/app/uploads
+    depends_on:
+      # Waits for the backend's healthcheck, so migrations have already run and the two
+      # cannot race to apply the same revision.
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+    networks: [dokploy-network]
+
+  frontend:
+    build:
+      context: ./frontend
+      target: prod
+      args:
+        # Inlined into the bundle by Next at build time, so it has to be here rather
+        # than in `environment`. Gets canonical URLs, Open Graph and the sitemap right.
+        NEXT_PUBLIC_SITE_URL: "${PUBLIC_URL}"
+        API_URL: http://backend:8000
+    environment:
+      NODE_ENV: production
+      # The browser never uses this. Next.js rewrites /api/* to it server-side, which is
+      # why the API needs no public domain and the cookies stay first-party.
+      API_URL: http://backend:8000
+      NEXT_PUBLIC_SITE_URL: "${PUBLIC_URL}"
+    # This is the one service that gets a domain. Add it in Dokploy's Domains tab
+    # against port 3000; do not add Traefik labels here.
+    expose:
+      - "3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      # busybox wget: the node:alpine image has no curl.
+      test: ["CMD-SHELL", "wget -q -T 5 -O /dev/null http://localhost:3000/ || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 8
+      start_period: 40s
+    restart: unless-stopped
+    networks: [dokploy-network]
+
+volumes:
+  pgdata:
+  redisdata:
+  # Doctor verification documents. Durable across redeploys on Dokploy, which is what
+  # makes UPLOADS_PERSISTENT=true true. Back it up, or move to S3.
+  uploads:
+
+networks:
+  # Created by Dokploy itself. `external: true` means compose joins it rather than
+  # trying to create it.
+  dokploy-network:
+    external: true

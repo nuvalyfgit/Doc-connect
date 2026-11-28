@@ -63,7 +63,12 @@ export function DoctorBooking({ lookup, via = "marketplace", standalone = false 
     if (profiles && profileId === null) setProfileId(profiles.find((p) => p.relation === "self")?.id ?? profiles[0]?.id ?? null);
   }, [profiles, profileId]);
 
-  const daySlots = slotData?.days.find((x) => x.date === day)?.slots ?? [];
+  // Memoised so the `grouped` useMemo below has a stable dependency; `?? []` would
+  // otherwise produce a fresh array on every render and defeat it.
+  const daySlots = useMemo(
+    () => slotData?.days.find((x) => x.date === day)?.slots ?? [],
+    [slotData, day],
+  );
   const grouped = useMemo(() => {
     const g: Record<string, Slot[]> = {};
     for (const s of daySlots) (g[slotPeriod(s.start)] ??= []).push(s);

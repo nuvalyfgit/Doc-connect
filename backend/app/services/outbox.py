@@ -9,7 +9,6 @@ Today the only receiver is the NuvaLyf EMR webhook (patient and visit events).
 WhatsApp / SMS delivery will be another handler here.
 """
 
-import asyncio
 import hashlib
 import hmac
 import json
@@ -22,7 +21,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.db import SessionLocal
 from app.models import OutboxEvent
 from app.services import consent
 from app.services.clock import now_local
@@ -30,13 +28,30 @@ from app.services.clock import now_local
 log = logging.getLogger("docconnect.outbox")
 settings = get_settings()
 
-BACKOFF = [timedelta(minutes=1), timedelta(minutes=5), timedelta(minutes=30), timedelta(hours=2), timedelta(hours=6)]
+BACKOFF = [
+    timedelta(minutes=1),
+    timedelta(minutes=5),
+    timedelta(minutes=30),
+    timedelta(hours=2),
+    timedelta(hours=6),
+]
 INTERVAL_SECONDS = 30
 
 
-async def emit(db: AsyncSession, event_type: str, aggregate_id: int, payload: dict, user_id: int | None = None) -> None:
-    db.add(OutboxEvent(event_type=event_type, aggregate_id=str(aggregate_id), payload=payload, user_id=user_id,
-                       idempotency_key=uuid.uuid4().hex, status="pending", next_attempt_at=now_local()))
+async def emit(
+    db: AsyncSession, event_type: str, aggregate_id: int, payload: dict, user_id: int | None = None
+) -> None:
+    db.add(
+        OutboxEvent(
+            event_type=event_type,
+            aggregate_id=str(aggregate_id),
+            payload=payload,
+            user_id=user_id,
+            idempotency_key=uuid.uuid4().hex,
+            status="pending",
+            next_attempt_at=now_local(),
+        )
+    )
 
 
 async def _deliver_emr(db: AsyncSession, e: OutboxEvent) -> tuple[str, str | None]:
@@ -45,24 +60,61 @@ async def _deliver_emr(db: AsyncSession, e: OutboxEvent) -> tuple[str, str | Non
         return "skipped", "EMR not connected"
     if e.user_id and not await consent.has(db, e.user_id, "emr_sync"):
         return "skipped", "Patient hasn't consented to EMR sync"
-    body = json.dumps({"event": e.event_type, "id": e.idempotency_key, "aggregate_id": e.aggregate_id,
-                       "occurred_at": e.created_at.isoformat(), "data": e.payload}, separators=(",", ":"))
+    body = json.dumps(
+        {
+            "event": e.event_type,
+            "id": e.idempotency_key,
+            "aggregate_id": e.aggregate_id,
+            "occurred_at": e.created_at.isoformat(),
+            "data": e.payload,
+        },
+        separators=(",", ":"),
+    )
     sig = hmac.new(settings.emr_webhook_secret.encode(), body.encode(), hashlib.sha256).hexdigest()
     async with httpx.AsyncClient(timeout=10) as c:
-        r = await c.post(settings.emr_webhook_url, content=body, headers={
-            "Content-Type": "application/json", "X-DocConnect-Event": e.event_type,
-            "Idempotency-Key": e.idempotency_key, "X-DocConnect-Signature": f"sha256={sig}"})
+        r = await c.post(
+            settings.emr_webhook_url,
+            content=body,
+            headers={
+                "Content-Type": "application/json",
+                "X-DocConnect-Event": e.event_type,
+                "Idempotency-Key": e.idempotency_key,
+                "X-DocConnect-Signature": f"sha256={sig}",
+            },
+        )
     if r.status_code >= 300:
         raise RuntimeError(f"EMR answered {r.status_code}")
     return "sent", None
 
 
+async def claim_due(db: AsyncSession, limit: int = 50) -> list[OutboxEvent]:
+    """Take ownership of up to `limit` due events (task P1-14).
+
+    `FOR UPDATE SKIP LOCKED` is what makes more than one worker safe. Without it, two
+    workers running the same query both selected the same rows and both POSTed them —
+    duplicate clinical data to the EMR, and a lost update race on `attempts`.
+    SKIP LOCKED makes each worker step over rows another already holds, so they share
+    the backlog instead of fighting over it.
+
+    The lock lives until the caller's transaction ends, so delivery and the status
+    write have to happen inside it — which is exactly what deliver_due does.
+
+    SQLite has no row locking and the test suite is single-threaded, so the clause is
+    only added on PostgreSQL.
+    """
+    stmt = (
+        select(OutboxEvent)
+        .where(OutboxEvent.status == "pending", OutboxEvent.next_attempt_at <= now_local())
+        .order_by(OutboxEvent.id)
+        .limit(limit)
+    )
+    if db.get_bind().dialect.name == "postgresql":
+        stmt = stmt.with_for_update(skip_locked=True)
+    return list(await db.scalars(stmt))
+
+
 async def deliver_due(db: AsyncSession, limit: int = 50) -> int:
-    now = now_local()
-    events = list(await db.scalars(
-        select(OutboxEvent).where(OutboxEvent.status == "pending", OutboxEvent.next_attempt_at <= now)
-        .order_by(OutboxEvent.id).limit(limit)
-    ))
+    events = await claim_due(db, limit)
     for e in events:
         e.attempts += 1
         try:
@@ -79,13 +131,32 @@ async def deliver_due(db: AsyncSession, limit: int = 50) -> int:
     return len(events)
 
 
-async def outbox_loop() -> None:
-    while True:
-        try:
-            async with SessionLocal() as db:
-                await deliver_due(db)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception("outbox run failed")
-        await asyncio.sleep(INTERVAL_SECONDS)
+async def replay_dead(db: AsyncSession, event_ids: list[int] | None = None) -> int:
+    """Put dead events back in the queue (task P1-16).
+
+    An event reaches `dead` after exhausting its backoff, which usually means the
+    receiver was down for hours rather than that the event was bad. Once it is healthy
+    again someone has to be able to say "try those again" without hand-editing rows,
+    especially now that `audit_log` is append-only and operators are not in the habit
+    of running UPDATEs.
+
+    Attempts reset to zero so the full backoff schedule is available again.
+    """
+    stmt = select(OutboxEvent).where(OutboxEvent.status == "dead")
+    if event_ids:
+        stmt = stmt.where(OutboxEvent.id.in_(event_ids))
+    revived = 0
+    for e in await db.scalars(stmt):
+        e.status = "pending"
+        e.attempts = 0
+        e.next_attempt_at = now_local()
+        e.last_error = None
+        revived += 1
+    await db.commit()
+    log.info("replayed %s dead outbox event(s)", revived)
+    return revived
+
+
+# The periodic loop that used to live here now lives in app/worker.py (task P1-13), so
+# the API process no longer schedules background work and can run as many instances as
+# it likes. This module keeps the logic; the worker decides when to call it.

@@ -1,0 +1,74 @@
+# Backend tooling config (tasks P1-06, P1-07).
+# pytest keeps its own pytest.ini so `pytest` works unchanged from this directory.
+
+[tool.ruff]
+target-version = "py311"
+line-length = 110          # the codebase already reads comfortably at this width
+src = ["."]
+exclude = ["migrations/versions", ".venv", "uploads"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W",      # pycodestyle
+    "F",           # pyflakes: real errors — undefined names, unused imports
+    "I",           # import sorting
+    "UP",          # pyupgrade: modern syntax for the target version
+    "B",           # bugbear: likely bugs
+    "ASYNC",       # blocking calls inside async functions
+    "S",           # bandit: security
+    "C4",          # comprehensions
+    "SIM",         # simplifiable code
+    "RUF",         # ruff's own rules
+]
+ignore = [
+    "E501",    # line length: the formatter owns this
+    "B008",    # function call in a default argument — this is how FastAPI's Depends works
+    "S101",    # assert: used throughout the tests on purpose
+    "SIM108",  # ternary instead of if/else is not always clearer
+]
+
+[tool.ruff.lint.per-file-ignores]
+# UP042 wants `enum.StrEnum` instead of `(str, enum.Enum)`. Not a blind change: StrEnum
+# alters what `str(member)` returns ("patient" vs "Role.patient"), and these enums are
+# persisted via SQLAlchemy with values_callable and compared by `.value` in several
+# places. Worth doing deliberately, with a migration check — tracked as its own cleanup.
+"app/models.py" = ["UP042"]
+# Tests assert on hard-coded demo credentials and talk to a local test server.
+"tests/*" = ["S105", "S106", "S311", "S113"]
+# The seeder deliberately uses a seeded RNG for reproducible demo data.
+"app/seed.py" = ["S311"]
+# Migrations are generated, and execute literal SQL by design.
+"migrations/*" = ["S608", "E402", "F401"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app"]
+
+[tool.mypy]
+python_version = "3.11"
+plugins = ["pydantic.mypy"]
+# Pragmatic starting point: catch real type errors across the codebase without
+# demanding full annotation coverage on day one. Tighten per-module over time
+# (task P1-07) rather than turning everything on and drowning in noise.
+warn_unused_configs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+no_implicit_optional = true
+check_untyped_defs = true
+ignore_missing_imports = true
+exclude = ['migrations/versions/.*', '\.venv']
+
+[[tool.mypy.overrides]]
+# The demo-data generator builds hundreds of ORM rows with positional construction and
+# throwaway locals. Typing it would be churn with no payoff: it never runs in a real
+# environment (app/seed.py refuses outside development/test, task P0-03).
+module = ["app.seed"]
+ignore_errors = true
+
+[[tool.mypy.overrides]]
+# These two routers lean on foreign-key integrity: `await db.get(X, row.x_id)` is typed
+# Optional but cannot be None for a row that exists. The honest fix is an explicit guard
+# at each site, which is a worthwhile cleanup but a large diff touching request paths —
+# tracked separately rather than rushed in alongside the mypy introduction. Everything
+# else in the backend is checked, so CI can enforce "no new type errors" from today.
+module = ["app.routers.admin", "app.routers.onboarding"]
+ignore_errors = true

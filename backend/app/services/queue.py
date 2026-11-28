@@ -89,9 +89,7 @@ async def queue_state(db: AsyncSession, practice: Practice, day: date) -> QueueS
         )
     )
     session = await db.scalar(
-        select(QueueSession).where(
-            QueueSession.practice_id == practice.id, QueueSession.visit_date == day
-        )
+        select(QueueSession).where(QueueSession.practice_id == practice.id, QueueSession.visit_date == day)
     )
     rules = list(await db.scalars(select(ScheduleRule).where(ScheduleRule.practice_id == practice.id)))
     planned = planned_start(rules, day)
@@ -143,5 +141,7 @@ async def queue_state(db: AsyncSession, practice: Practice, day: date) -> QueueS
         now_serving=serving,
         waiting=entries,
         done=done,
-        undoable=[a for a in appts if a.status == AppointmentStatus.no_show and a.undo_until and a.undo_until > now],
+        undoable=[
+            a for a in appts if a.status == AppointmentStatus.no_show and a.undo_until and a.undo_until > now
+        ],
     )

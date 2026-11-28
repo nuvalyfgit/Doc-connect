@@ -1,0 +1,222 @@
+# Continuous integration (tasks P1-05, P1-23).
+#
+# There was no CI at all, which is how two tests stayed broken for weeks after the
+# verification refactor and how `npm run lint` shipped pointing at a config that did not
+# exist. Every gate here corresponds to something that actually went wrong.
+#
+# The jobs are independent so a frontend failure does not hide a backend one.
+
+name: CI
+
+# Pull requests only. Pushes to main go through deploy.yml, which runs the fast
+# `critical` gate, deploys, and then runs this full suite after the fact — so running
+# everything twice on the same commit would just make shipping slower.
+on:
+  pull_request:
+  workflow_dispatch:
+
+# A new push supersedes the previous run on the same branch.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.11.9" # matches the Dockerfile
+  NODE_VERSION: "20"
+
+jobs:
+  backend:
+    name: Backend (lint, types, tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install ruff mypy
+
+      - name: Ruff (lint)
+        run: ruff check --output-format=github .
+
+      - name: Ruff (format)
+        run: ruff format --check .
+
+      - name: Mypy
+        run: mypy app
+
+      - name: Tests
+        # conftest.py points DATABASE_URL at a local SQLite file, so no service needed.
+        run: python -m pytest -q
+        env:
+          ENVIRONMENT: test
+
+      - name: Markdown links resolve
+        working-directory: .
+        run: python scripts/check_doc_links.py
+
+      - name: Seeder is not reachable on start-up
+        # Guards task P0-01, the one that could destroy the database on a restart.
+        working-directory: .
+        run: |
+          pip install pyyaml
+          python scripts/check_no_seeder_in_startup.py
+
+      - name: Startup checks reject a dev configuration
+        # The guard from task P0-04 is the thing standing between a dev default and
+        # production, so prove it still fires rather than trusting it.
+        run: |
+          python - <<'PY'
+          from app.config import Settings
+          from app.startup_checks import collect_problems
+          problems = collect_problems(Settings(environment="production"))
+          assert problems, "startup checks passed a production config full of dev defaults"
+          print(f"correctly refused {len(problems)} unsafe setting(s)")
+          PY
+
+  migrations:
+    name: Migrations match the models
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: docconnect
+          POSTGRES_PASSWORD: docconnect
+          POSTGRES_DB: docconnect
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U docconnect"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql+asyncpg://docconnect:docconnect@localhost:5432/docconnect
+      ENVIRONMENT: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - run: pip install -r requirements.txt
+
+      - name: Upgrade from empty
+        # Catches a migration that only works against an already-populated database.
+        run: alembic upgrade head
+
+      - name: No drift between models and migrations
+        # The project keeps create_all() for tests and Alembic for deployments, so the
+        # two could silently diverge. This is the check that stops that happening: if a
+        # model changed without a migration, autogenerate finds a difference and fails.
+        run: alembic check
+
+      - name: Downgrade to base
+        # A migration nobody can roll back is not a migration you can deploy safely.
+        # Irreversible ones (the prescription repair) document that with a no-op
+        # downgrade, which still has to run cleanly.
+        run: alembic downgrade base
+
+  frontend:
+    name: Frontend (lint, types, tests, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Tests
+        run: npm run test
+
+      - name: Build
+        run: npm run build
+        env:
+          # The build only needs this to exist; no backend is reachable in CI, and
+          # lib/server-api.ts is written to fall back rather than fail the build.
+          API_URL: http://127.0.0.1:8000
+
+  security:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: pip-audit
+        run: |
+          pip install pip-audit
+          pip-audit -r backend/requirements.txt --strict
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: npm audit
+        working-directory: frontend
+        # High and above fails the build. Moderate findings are reported but do not
+        # block: the postcss advisories were build-time only, and blocking on those
+        # would have meant taking a Next major upgrade as an emergency.
+        run: |
+          npm ci --ignore-scripts
+          npm audit --audit-level=high
+
+  docker:
+    name: Docker images build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          target: prod
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          target: prod
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

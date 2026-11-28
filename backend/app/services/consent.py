@@ -11,9 +11,13 @@ PURPOSES = ("care", "notifications", "emr_sync", "telemedicine", "doctor_terms")
 
 
 async def has(db: AsyncSession, user_id: int, purpose: str) -> bool:
-    return bool(await db.scalar(
-        select(Consent.id).where(Consent.user_id == user_id, Consent.purpose == purpose, Consent.revoked_at.is_(None))
-    ))
+    return bool(
+        await db.scalar(
+            select(Consent.id).where(
+                Consent.user_id == user_id, Consent.purpose == purpose, Consent.revoked_at.is_(None)
+            )
+        )
+    )
 
 
 async def grant(db: AsyncSession, user_id: int, purpose: str) -> None:
@@ -22,5 +26,9 @@ async def grant(db: AsyncSession, user_id: int, purpose: str) -> None:
 
 
 async def revoke(db: AsyncSession, user_id: int, purpose: str) -> None:
-    for c in await db.scalars(select(Consent).where(Consent.user_id == user_id, Consent.purpose == purpose, Consent.revoked_at.is_(None))):
+    for c in await db.scalars(
+        select(Consent).where(
+            Consent.user_id == user_id, Consent.purpose == purpose, Consent.revoked_at.is_(None)
+        )
+    ):
         c.revoked_at = now_local()

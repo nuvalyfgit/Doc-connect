@@ -1,13 +1,22 @@
-"""Trust signals computed from real visits, not opinions alone."""
+"""Trust signals computed from real visits, not opinions alone.
+
+Everything here is aggregated by the database (task P2-04). This used to load one row
+per completed appointment for every doctor in a search result and reduce them in
+Python, so a popular doctor made every search that matched them slower. Now the work is
+a GROUP BY and the result is a handful of rows however many visits there are.
+"""
 
 from dataclasses import dataclass
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Appointment, AppointmentStatus, Review
 
 ON_TIME_GRACE_MIN = 15
+# Below this many timed visits a percentage says more about luck than punctuality, so
+# none is shown at all.
+MIN_TIMED_VISITS = 3
 
 
 @dataclass
@@ -31,19 +40,28 @@ async def stats_for(db: AsyncSession, doctor_ids: list[int]) -> dict[int, Doctor
         out[did].rating = round(float(avg), 1)
         out[did].review_count = cnt
 
+    # minutes_late is written when a visit completes, so punctuality is a sum over an
+    # integer column here rather than datetime arithmetic — which keeps this one query
+    # identical on PostgreSQL and on SQLite.
+    on_time = func.sum(case((Appointment.minutes_late <= ON_TIME_GRACE_MIN, 1), else_=0))
+    timed = func.count(Appointment.minutes_late)
+
     rows = await db.execute(
-        select(Appointment.doctor_id, Appointment.start_at, Appointment.started_at).where(
+        select(
+            Appointment.doctor_id,
+            func.count(Appointment.id),
+            timed,
+            on_time,
+        )
+        .where(
             Appointment.doctor_id.in_(doctor_ids),
             Appointment.status == AppointmentStatus.completed,
         )
+        .group_by(Appointment.doctor_id)
     )
-    timed: dict[int, list[bool]] = {}
-    for did, start_at, started_at in rows:
-        out[did].patients_seen += 1
-        if start_at and started_at:
-            late = (started_at - start_at).total_seconds() / 60
-            timed.setdefault(did, []).append(late <= ON_TIME_GRACE_MIN)
-    for did, flags in timed.items():
-        if len(flags) >= 3:
-            out[did].on_time_pct = round(100 * sum(flags) / len(flags))
+    for did, seen, timed_count, on_time_count in rows:
+        stats = out[did]
+        stats.patients_seen = seen or 0
+        if (timed_count or 0) >= MIN_TIMED_VISITS:
+            stats.on_time_pct = round(100 * (on_time_count or 0) / timed_count)
     return out

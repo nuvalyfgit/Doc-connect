@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import bcrypt
 import jwt
@@ -19,16 +19,29 @@ def verify_password(password: str, hashed: str) -> bool:
         return False
 
 
-def create_access_token(user_id: int, role: str, portal: str) -> str:
-    now = datetime.now(timezone.utc)
+def create_access_token(user_id: int, role: str, portal: str, session_id: str) -> str:
+    """`sid` ties the token to a revocable server-side session (task P0-14)."""
+    now = datetime.now(UTC)
     payload = {
         "sub": str(user_id),
         "role": role,
         "portal": portal,
+        "sid": session_id,
         "iat": now,
         "exp": now + timedelta(minutes=settings.access_token_minutes),
     }
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
+
+
+def create_mfa_challenge_token(user_id: int, portal: str) -> str:
+    """Short-lived proof that the password step passed, carried between the two halves
+    of an MFA login (task P0-28). It authorises nothing on its own."""
+    now = datetime.now(UTC)
+    return jwt.encode(
+        {"sub": str(user_id), "portal": portal, "use": "mfa", "iat": now, "exp": now + timedelta(minutes=5)},
+        settings.jwt_secret,
+        algorithm=settings.jwt_algorithm,
+    )
 
 
 def decode_token(token: str) -> dict | None:

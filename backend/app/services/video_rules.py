@@ -11,14 +11,26 @@ LIVE = (AppointmentStatus.confirmed, AppointmentStatus.checked_in, AppointmentSt
 
 
 def window(a: Appointment, eta: datetime | None = None) -> tuple[datetime, datetime]:
+    """When the video room is open for this appointment.
+
+    Requires a scheduled time: a walk-in has start_at = NULL and cannot be a video
+    consult, so callers must not reach here with neither a start time nor an ETA.
+    """
     start = min(a.start_at, eta) if eta and a.start_at else (a.start_at or eta)
-    end = (a.end_at or a.start_at) + JOIN_LATE
-    return start - JOIN_EARLY, end
+    end_base = a.end_at or a.start_at
+    if start is None or end_base is None:
+        raise ValueError(f"appointment {a.id} has no scheduled time, so it has no video join window")
+    return start - JOIN_EARLY, end_base + JOIN_LATE
 
 
 def doctor_no_show(a: Appointment, now: datetime) -> bool:
-    return (a.mode == ConsultMode.video and a.status in LIVE and a.doctor_joined_at is None
-            and a.start_at is not None and now > a.start_at + DOCTOR_NO_SHOW)
+    return (
+        a.mode == ConsultMode.video
+        and a.status in LIVE
+        and a.doctor_joined_at is None
+        and a.start_at is not None
+        and now > a.start_at + DOCTOR_NO_SHOW
+    )
 
 
 def video_state(a: Appointment, now: datetime, eta: datetime | None = None) -> dict | None:

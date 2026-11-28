@@ -13,8 +13,14 @@ pytestmark = pytest.mark.asyncio
 async def clients():
     await seed()
     t = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=t, base_url="http://test") as doc, httpx.AsyncClient(transport=t, base_url="http://test") as pat:
-        for c, portal, email in ((doc, "doctor", "doctor@docconnect.dev"), (pat, "patient", "patient@docconnect.dev")):
+    async with (
+        httpx.AsyncClient(transport=t, base_url="http://test") as doc,
+        httpx.AsyncClient(transport=t, base_url="http://test") as pat,
+    ):
+        for c, portal, email in (
+            (doc, "doctor", "doctor@docconnect.dev"),
+            (pat, "patient", "patient@docconnect.dev"),
+        ):
             r = await c.post(f"/api/auth/{portal}/login", json={"email": email, "password": DEMO_PASSWORD})
             assert r.status_code == 200
         yield doc, pat
@@ -37,7 +43,11 @@ async def test_tv_screen_shows_tokens_not_names(clients):
 async def test_qr_check_in_and_walk_in(clients):
     doc, pat = clients
     pid = await practice_id(doc)
-    mine = [a for a in (await pat.get("/api/patient/appointments")).json() if a["practice_id"] == pid and a["status"] == "confirmed"]
+    mine = [
+        a
+        for a in (await pat.get("/api/patient/appointments")).json()
+        if a["practice_id"] == pid and a["status"] == "confirmed"
+    ]
     assert mine
     r = await pat.post(f"/api/patient/appointments/{mine[0]['id']}/check-in")
     assert r.status_code == 200 and r.json()["status"] == "checked_in"
@@ -46,17 +56,27 @@ async def test_qr_check_in_and_walk_in(clients):
     assert r.status_code == 409
     profiles = (await pat.get("/api/patient/profiles")).json()
     child = next(p for p in profiles if p["relation"] == "child")
-    r = await pat.post("/api/patient/walk-in", json={"practice_id": pid, "profile_id": child["id"], "reason": "rash"})
+    r = await pat.post(
+        "/api/patient/walk-in", json={"practice_id": pid, "profile_id": child["id"], "reason": "rash"}
+    )
     assert r.status_code == 201
     a = r.json()
-    assert a["source"] == "walk_in" and a["channel"] == "clinic" and a["commission"] == 0 and a["token_no"] >= 101
+    assert (
+        a["source"] == "walk_in"
+        and a["channel"] == "clinic"
+        and a["commission"] == 0
+        and a["token_no"] >= 101
+    )
 
 
 async def test_delay_broadcast_moves_eta_and_notifies(clients):
     doc, pat = clients
     pid = await practice_id(doc)
     before = (await doc.get("/api/doctor/queue")).json()["queue"]["waiting"]
-    r = await doc.post("/api/doctor/queue/announce", json={"practice_id": pid, "kind": "delay", "minutes": 45, "message": "Emergency at the hospital"})
+    r = await doc.post(
+        "/api/doctor/queue/announce",
+        json={"practice_id": pid, "kind": "delay", "minutes": 45, "message": "Emergency at the hospital"},
+    )
     q = r.json()["queue"]
     assert q["notice"] == "Emergency at the hospital" and q["delay_minutes"] >= 44
     assert q["waiting"][0]["eta"] > before[0]["eta"]
@@ -70,7 +90,31 @@ async def test_delay_broadcast_moves_eta_and_notifies(clients):
 async def test_close_clinic_cancels_line(clients):
     doc, pat = clients
     pid = await practice_id(doc)
-    r = await doc.post("/api/doctor/queue/announce", json={"practice_id": pid, "kind": "closed", "message": "Power cut"})
+
+    # Closing the day cancels every booking in the line, so it is gated on typing CLOSE.
+    r = await doc.post(
+        "/api/doctor/queue/announce", json={"practice_id": pid, "kind": "closed", "message": "Power cut"}
+    )
+    assert r.status_code == 422, "closing the day must require the CLOSE confirmation"
+
+    # The demo data puts a patient mid-consult whenever the clock falls inside the
+    # doctor's hours, and closing the day is refused while someone is in the room --
+    # correctly, since their visit would be cancelled from under them. So finish that
+    # consult first, which is what the error message tells a doctor to do.
+    #
+    # Without this the test passes or fails depending on the time of day it runs, which
+    # is the worst kind of test: green on a laptop at 3am, red in CI at noon.
+    queue = (await doc.get(f"/api/doctor/queue?practice_id={pid}")).json()["queue"]
+    serving = queue.get("now_serving")
+    if serving:
+        done = await doc.post(f"/api/doctor/appointments/{serving['id']}/status", json={"action": "complete"})
+        assert done.status_code == 200, done.text
+
+    r = await doc.post(
+        "/api/doctor/queue/announce",
+        json={"practice_id": pid, "kind": "closed", "message": "Power cut", "confirm": "CLOSE"},
+    )
+    assert r.status_code == 200, r.text
     q = r.json()["queue"]
     assert q["closed"] and q["waiting"] == []
     inbox = (await pat.get("/api/patient/notifications")).json()
@@ -88,14 +132,21 @@ async def test_waitlist_gets_freed_slot(clients):
     assert detail["slug"] == "kavya-rao"
     slots = (await pat.get(f"/api/doctors/1/slots?practice_id={pid}&days=7")).json()["days"]
     day = next(d for d in slots if any(s["available"] for s in d["slots"]))
-    r = await pat.post("/api/patient/waitlist", json={"practice_id": pid, "latest_date": day["date"], "profile_id": parent["id"]})
+    r = await pat.post(
+        "/api/patient/waitlist",
+        json={"practice_id": pid, "latest_date": day["date"], "profile_id": parent["id"]},
+    )
     assert r.status_code == 201
 
     other = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
     async with other:
-        await other.post("/api/auth/patient/login", json={"email": "diya1@example.com", "password": DEMO_PASSWORD})
+        await other.post(
+            "/api/auth/patient/login", json={"email": "diya1@example.com", "password": DEMO_PASSWORD}
+        )
         slot = next(s for s in day["slots"] if s["available"])
-        r = await other.post("/api/patient/appointments", json={"practice_id": pid, "start_at": slot["start"]})
+        r = await other.post(
+            "/api/patient/appointments", json={"practice_id": pid, "start_at": slot["start"]}
+        )
         assert r.status_code == 201, r.text
         await other.post(f"/api/patient/appointments/{r.json()['id']}/cancel", json={})
 
@@ -111,7 +162,15 @@ async def test_doctor_link_has_zero_commission(clients):
     parent = next(p for p in profiles if p["relation"] == "parent")
     slots = (await pat.get(f"/api/doctors/1/slots?practice_id={pid}&days=7")).json()["days"]
     slot = next(s for d in slots for s in d["slots"] if s["available"])
-    r = await pat.post("/api/patient/appointments", json={"practice_id": pid, "start_at": slot["start"], "profile_id": parent["id"], "via": "doctor_link"})
+    r = await pat.post(
+        "/api/patient/appointments",
+        json={
+            "practice_id": pid,
+            "start_at": slot["start"],
+            "profile_id": parent["id"],
+            "via": "doctor_link",
+        },
+    )
     assert r.status_code == 201 and r.json()["channel"] == "doctor_link" and r.json()["commission"] == 0
 
     stats = (await doc.get("/api/doctor/stats")).json()

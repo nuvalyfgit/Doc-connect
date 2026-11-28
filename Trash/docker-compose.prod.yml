@@ -1,0 +1,52 @@
+# Production-like build, for verifying the real images before deploying.
+#
+#   cp .env.docker.example .env
+#   # edit .env and set real values
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#
+# Differences from the dev stack:
+#   - production image targets (compiled Next.js build, no hot reload, no source mount)
+#   - every dev-only flag turned off: OTP_DEV_ECHO, AUTO_CREATE_TABLES, COOKIE_SECURE
+#   - secrets come from the environment, never from this file
+#   - no seed service
+#
+# These overrides are what tasks P0-04 and P0-05 should enforce in code, so the app
+# refuses to boot with a dev value rather than relying on remembering to set them here.
+
+services:
+  backend:
+    build:
+      target: prod
+    environment:
+      ENVIRONMENT: production
+      # Required. 32+ random bytes, e.g. `openssl rand -hex 32`. No default on purpose.
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set}
+      COOKIE_SECURE: "true"
+      OTP_DEV_ECHO: "false"
+      # Schema changes go through Alembic once task P0-10 lands.
+      AUTO_CREATE_TABLES: "false"
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      TIMEZONE: ${TIMEZONE:-Asia/Kolkata}
+      MARKETPLACE_COMMISSION_PCT: ${MARKETPLACE_COMMISSION_PCT:-10}
+      # Local disk is ephemeral in real hosting — task P0-12 replaces this with S3.
+      UPLOAD_DIR: /app/uploads
+      # Optional integrations; empty means "not connected" and the app degrades cleanly.
+      HMS_ACCESS_KEY: ${HMS_ACCESS_KEY:-}
+      HMS_SECRET: ${HMS_SECRET:-}
+      HMS_TEMPLATE_ID: ${HMS_TEMPLATE_ID:-}
+      HMS_SUBDOMAIN: ${HMS_SUBDOMAIN:-}
+      EMR_WEBHOOK_URL: ${EMR_WEBHOOK_URL:-}
+      EMR_WEBHOOK_SECRET: ${EMR_WEBHOOK_SECRET:-}
+    volumes:
+      - uploads:/app/uploads
+    restart: always
+
+  frontend:
+    build:
+      target: prod
+    environment:
+      NODE_ENV: production
+      API_URL: http://backend:8000
+    volumes: []
+    restart: always

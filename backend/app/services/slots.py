@@ -7,7 +7,15 @@ from datetime import date, datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import ACTIVE_STATUSES, Appointment, AppointmentStatus, Practice, QueueSession, ScheduleBlock, ScheduleRule
+from app.models import (
+    ACTIVE_STATUSES,
+    Appointment,
+    AppointmentStatus,
+    Practice,
+    QueueSession,
+    ScheduleBlock,
+    ScheduleRule,
+)
 from app.services.clock import now_local
 
 # A slot that starts sooner than this is no longer offered.
@@ -77,14 +85,16 @@ async def availability(
         blocks_by[b.practice_id].append(b)
 
     closed = set(
-        (await db.execute(
-            select(QueueSession.practice_id, QueueSession.visit_date).where(
-                QueueSession.practice_id.in_(ids),
-                QueueSession.closed_at.is_not(None),
-                QueueSession.visit_date >= start,
-                QueueSession.visit_date < start + timedelta(days=days),
+        (
+            await db.execute(
+                select(QueueSession.practice_id, QueueSession.visit_date).where(
+                    QueueSession.practice_id.in_(ids),
+                    QueueSession.closed_at.is_not(None),
+                    QueueSession.visit_date >= start,
+                    QueueSession.visit_date < start + timedelta(days=days),
+                )
             )
-        )).all()
+        ).all()
     )
 
     cutoff = now_local() + BOOKING_LEAD

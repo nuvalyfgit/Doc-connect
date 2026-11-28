@@ -21,7 +21,6 @@ from sqlalchemy import (
     Text,
     Time,
     UniqueConstraint,
-    func,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -112,6 +111,11 @@ class User(TimestampMixin, Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     # Set for clinic_admin users: the clinic they manage.
     clinic_id: Mapped[int | None] = mapped_column(ForeignKey("clinics.id"))
+    # Email ownership (task P0-15). NULL = unverified.
+    email_verified_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # Second factor, required of administrators (task P0-28).
+    totp_secret: Mapped[str | None] = mapped_column(String(64))
+    totp_enabled_at: Mapped[datetime | None] = mapped_column(DateTime)
 
     doctor: Mapped["Doctor | None"] = relationship(back_populates="user", uselist=False)
     profiles: Mapped[list["PatientProfile"]] = relationship(back_populates="user")
@@ -183,16 +187,24 @@ class Doctor(TimestampMixin, Base):
     registration_year: Mapped[int | None] = mapped_column(Integer)
     identity_method: Mapped[str | None] = mapped_column(String(20))  # manual until the registry is connected
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime)
-    review_note: Mapped[str | None] = mapped_column(String(300))  # why the admin rejected, shown to the doctor
+    review_note: Mapped[str | None] = mapped_column(
+        String(300)
+    )  # why the admin rejected, shown to the doctor
     # Verification gate I (profile). See services/verification.py.
     system_of_medicine: Mapped[str | None] = mapped_column(String(20))  # allopathy, dentistry, homoeopathy
-    profile_status: Mapped[str | None] = mapped_column(String(20))  # draft, in_review, needs_info, verified, rejected, suspended
+    profile_status: Mapped[str | None] = mapped_column(
+        String(20)
+    )  # draft, in_review, needs_info, verified, rejected, suspended
     profile_note: Mapped[str | None] = mapped_column(String(400))  # message from the admin to the doctor
-    registry_result: Mapped[str | None] = mapped_column(String(20))  # found, not_found (recorded by the admin)
+    registry_result: Mapped[str | None] = mapped_column(
+        String(20)
+    )  # found, not_found (recorded by the admin)
     registry_note: Mapped[str | None] = mapped_column(String(300))
     registry_checked_at: Mapped[datetime | None] = mapped_column(DateTime)
     digilocker_unavailable: Mapped[bool | None] = mapped_column(Boolean)
-    decided_by: Mapped[int | None] = mapped_column(Integer)  # admin who last approved or rejected (appeals go to someone else)
+    decided_by: Mapped[int | None] = mapped_column(
+        Integer
+    )  # admin who last approved or rejected (appeals go to someone else)
     appeal_note: Mapped[str | None] = mapped_column(String(400))
     appealed_at: Mapped[datetime | None] = mapped_column(DateTime)
 
@@ -279,6 +291,34 @@ class Appointment(TimestampMixin, Base):
             postgresql_where=text("status IN ('confirmed','checked_in','in_consult','completed')"),
             sqlite_where=text("status IN ('confirmed','checked_in','in_consult','completed')"),
         ),
+        # Walk-in tokens are allocated as MAX+1, which two concurrent walk-ins can read
+        # identically (front desk and a patient scanning the QR at the same instant).
+        # uq_live_slot cannot catch it because walk-ins have start_at = NULL, so this
+        # guards the token itself (task P0-25). Partial, like uq_live_slot: a cancelled
+        # booking releases its token for reuse.
+        Index(
+            "uq_live_token",
+            "practice_id",
+            "visit_date",
+            "token_no",
+            unique=True,
+            postgresql_where=text("status IN ('confirmed','checked_in','in_consult','completed')"),
+            sqlite_where=text("status IN ('confirmed','checked_in','in_consult','completed')"),
+        ),
+        # Composite indexes for the hot read paths (task P2-18). Every index here used
+        # to be single-column while every one of these queries filters on two, so
+        # PostgreSQL read one column from an index and then filtered the rest by hand.
+        #
+        # queue_state(): WHERE practice_id = ? AND visit_date = ?. The clinic TV polls
+        # this every 5 seconds per screen, so it is the most-run query in the system.
+        Index("ix_appointments_practice_day", "practice_id", "visit_date"),
+        # stats_for(): WHERE doctor_id IN (...) AND status = 'completed'. Runs on every
+        # doctor search, and reads every completed visit for every matched doctor.
+        Index("ix_appointments_doctor_status", "doctor_id", "status"),
+        # The reminder sweep: WHERE status = 'confirmed' AND start_at BETWEEN ? AND ?.
+        Index("ix_appointments_status_start", "status", "start_at"),
+        # A patient's own list: WHERE patient_profile_id = ? ORDER BY visit_date DESC.
+        Index("ix_appointments_patient_day", "patient_profile_id", "visit_date"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -291,9 +331,7 @@ class Appointment(TimestampMixin, Base):
     source: Mapped[AppointmentSource] = mapped_column(
         _enum(AppointmentSource), default=AppointmentSource.online
     )
-    channel: Mapped[BookingChannel] = mapped_column(
-        _enum(BookingChannel), default=BookingChannel.marketplace
-    )
+    channel: Mapped[BookingChannel] = mapped_column(_enum(BookingChannel), default=BookingChannel.marketplace)
     commission: Mapped[int] = mapped_column(Integer, default=0)  # rupees the platform keeps
     status: Mapped[AppointmentStatus] = mapped_column(
         _enum(AppointmentStatus), default=AppointmentStatus.confirmed, index=True
@@ -307,6 +345,11 @@ class Appointment(TimestampMixin, Base):
     checked_in_at: Mapped[datetime | None] = mapped_column(DateTime)
     started_at: Mapped[datetime | None] = mapped_column(DateTime)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # How many minutes after the booked slot the consult actually started. Written once
+    # when the visit completes, so the on-time percentage is a plain SQL aggregate
+    # instead of loading every visit into Python on every search (task P2-04).
+    # NULL for walk-ins, which have no slot to be late for.
+    minutes_late: Mapped[int | None] = mapped_column(Integer)
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime)
     cancel_reason: Mapped[str | None] = mapped_column(String(200))
     # Arrived / no-show marks can be undone for a few minutes.
@@ -324,9 +367,7 @@ class Appointment(TimestampMixin, Base):
     practice: Mapped[Practice] = relationship()
     doctor: Mapped[Doctor] = relationship()
     patient: Mapped[PatientProfile] = relationship()
-    prescription: Mapped["Prescription | None"] = relationship(
-        back_populates="appointment", uselist=False
-    )
+    prescription: Mapped["Prescription | None"] = relationship(back_populates="appointment", uselist=False)
     review: Mapped["Review | None"] = relationship(back_populates="appointment", uselist=False)
 
 
@@ -378,6 +419,12 @@ class Notification(TimestampMixin, Base):
     body: Mapped[str] = mapped_column(String(400), default="")
     link: Mapped[str | None] = mapped_column(String(300))
     read_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+    __table_args__ = (
+        # inbox(): WHERE user_id = ? ORDER BY id DESC LIMIT 30. Descending so the index
+        # is read in the order the query wants rather than sorted afterwards (task P2-18).
+        Index("ix_notifications_user_recent", "user_id", id.desc()),
+    )
 
 
 class WaitlistEntry(TimestampMixin, Base):
@@ -450,7 +497,9 @@ class Workplace(TimestampMixin, Base):
     status: Mapped[WorkplaceStatus] = mapped_column(_enum(WorkplaceStatus), default=WorkplaceStatus.in_review)
     note: Mapped[str | None] = mapped_column(String(400))  # admin message to the doctor
     # Gate III: reception confirmation by single-use link
-    confirm_status: Mapped[str] = mapped_column(String(12), default="not_sent")  # not_sent, sent, approved, declined, expired
+    confirm_status: Mapped[str] = mapped_column(
+        String(12), default="not_sent"
+    )  # not_sent, sent, approved, declined, expired
     confirm_token_hash: Mapped[str | None] = mapped_column(String(64), index=True)
     confirm_expires_at: Mapped[datetime | None] = mapped_column(DateTime)
     confirm_sent_at: Mapped[datetime | None] = mapped_column(DateTime)
@@ -458,10 +507,15 @@ class Workplace(TimestampMixin, Base):
     confirm_sends: Mapped[int] = mapped_column(Integer, default=0)
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime)
     confirmed_via: Mapped[str | None] = mapped_column(String(10))  # link, phone
-    dev_link: Mapped[str | None] = mapped_column(String(200))  # test mode only: no SMS is sent, so the link is shown
+    dev_link: Mapped[str | None] = mapped_column(
+        String(200)
+    )  # test mode only: no SMS is sent, so the link is shown
 
     clinic: Mapped[Clinic] = relationship()
     practice: Mapped[Practice] = relationship()
+    # Added so the reminder sweep can eager-load the doctor with the workplace instead
+    # of fetching one per row (task P2-11). Relationship only, so no schema change.
+    doctor: Mapped["Doctor"] = relationship()
 
 
 class DoctorDocument(Base):
@@ -528,7 +582,9 @@ class Consent(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
-    purpose: Mapped[str] = mapped_column(String(20))  # care, notifications, emr_sync, telemedicine, doctor_terms
+    purpose: Mapped[str] = mapped_column(
+        String(20)
+    )  # care, notifications, emr_sync, telemedicine, doctor_terms
     version: Mapped[str] = mapped_column(String(20))
     granted_at: Mapped[datetime] = mapped_column(DateTime)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime)
@@ -542,12 +598,94 @@ class OutboxEvent(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     event_type: Mapped[str] = mapped_column(String(40), index=True)
     aggregate_id: Mapped[str] = mapped_column(String(40))
-    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))  # patient account, for the consent check
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id")
+    )  # patient account, for the consent check
     payload: Mapped[dict] = mapped_column(JSON, default=dict)
     idempotency_key: Mapped[str] = mapped_column(String(40), unique=True)
-    status: Mapped[str] = mapped_column(String(10), default="pending", index=True)  # pending, sent, skipped, dead
+    status: Mapped[str] = mapped_column(
+        String(10), default="pending", index=True
+    )  # pending, sent, skipped, dead
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     next_attempt_at: Mapped[datetime] = mapped_column(DateTime, default=_now, index=True)
     last_error: Mapped[str | None] = mapped_column(String(300))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+    __table_args__ = (
+        # claim_due(): WHERE status = 'pending' AND next_attempt_at <= now
+        # ORDER BY id, FOR UPDATE SKIP LOCKED. Runs every 30 seconds per worker, and
+        # the table only grows, so scanning it gets slower for ever (task P2-18).
+        Index("ix_outbox_pending_due", "status", "next_attempt_at"),
+    )
+
+
+class UserSession(Base):
+    """One signed-in session.
+
+    The access token carries this row's id, so a session can be ended server-side
+    (task P0-14). A bare JWT cannot be revoked: before this, "log out" only deleted the
+    cookie and a stolen token stayed usable for its full 12-hour life.
+
+    Two expiries on purpose:
+      * expires_at           slides forward while the session is in use (idle timeout)
+      * absolute_expires_at  never moves, so a session cannot live for ever
+    """
+
+    __tablename__ = "user_sessions"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    portal: Mapped[str] = mapped_column(String(10))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    absolute_expires_at: Mapped[datetime] = mapped_column(DateTime)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime)
+    # logout | logout_all | password_change | admin | mfa_reset
+    revoked_reason: Mapped[str | None] = mapped_column(String(20))
+    ip: Mapped[str | None] = mapped_column(String(45))
+    user_agent: Mapped[str | None] = mapped_column(String(200))
+
+
+class RecoveryCode(Base):
+    """Single-use backup code for an administrator who has lost their phone (P0-28).
+    Only the hash is stored, exactly like a password."""
+
+    __tablename__ = "recovery_codes"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    code_hash: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class PlatformSetting(Base):
+    """A platform-wide business setting an administrator may change without a deploy.
+
+    Why these are not environment variables: the commission rate is a commercial
+    decision that changes in response to the market, and a deploy to change a number is
+    a reason not to change it. Everything in `.env` stays what it is -- a fact about the
+    deployment (secrets, hostnames, which provider), set once by whoever runs the
+    servers.
+
+    Only keys in `app.services.platform_settings.REGISTRY` are accepted, each with its
+    own validation, and the registry's default is used when no row exists. So this table
+    holds overrides, not state the application needs to start: an empty table is a
+    working platform, and `MARKETPLACE_COMMISSION_PCT` in the environment remains the
+    value until somebody changes it on the admin screen.
+
+    Every write is mirrored into `audit_log` (append-only), which is what makes the
+    commission rate defensible when a doctor disputes an invoice: the rate that applied
+    to any appointment is the one in force at its `created_at`.
+    """
+
+    __tablename__ = "platform_settings"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    # Stored as text whatever the declared type, and parsed by the registry on read.
+    # One column keeps the table and its migration trivial; the registry is the schema.
+    value: Mapped[str] = mapped_column(String(255))
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
+    updated_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))

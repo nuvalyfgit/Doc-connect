@@ -39,7 +39,7 @@ function OwnLink() {
   );
 }
 
-export default function Page() {
+export default function OwnLinkPage() {
   return (
     <Suspense fallback={<PageLoader />}>
       <OwnLink />

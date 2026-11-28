@@ -23,7 +23,10 @@ function DoctorSearch() {
   const get = (k: string) => params.get(k) ?? "";
   const set = (patch: Record<string, string>) => {
     const p = new URLSearchParams(params.toString());
-    for (const [k, v] of Object.entries(patch)) (v ? p.set(k, v) : p.delete(k));
+    for (const [k, v] of Object.entries(patch)) {
+      if (v) p.set(k, v);
+      else p.delete(k);
+    }
     router.replace(`${path}?${p.toString()}`, { scroll: false });
   };
   const [q, setQ] = useState(get("q"));

@@ -32,15 +32,24 @@ def provider() -> str:
 
 def _management_token() -> str:
     now = int(time.time())
-    payload = {"access_key": settings.hms_access_key, "type": "management", "version": 2,
-               "iat": now, "nbf": now, "exp": now + 600, "jti": str(uuid.uuid4())}
+    payload = {
+        "access_key": settings.hms_access_key,
+        "type": "management",
+        "version": 2,
+        "iat": now,
+        "nbf": now,
+        "exp": now + 600,
+        "jti": str(uuid.uuid4()),
+    }
     return jwt.encode(payload, settings.hms_secret, algorithm="HS256")
 
 
 async def _call(method: str, path: str, json: dict | None = None) -> dict:
     try:
         async with httpx.AsyncClient(timeout=10) as c:
-            r = await c.request(method, API + path, json=json, headers={"Authorization": f"Bearer {_management_token()}"})
+            r = await c.request(
+                method, API + path, json=json, headers={"Authorization": f"Bearer {_management_token()}"}
+            )
     except httpx.HTTPError as e:
         raise VideoError("Couldn't reach the video service. Try again in a moment.") from e
     if r.status_code >= 400:
@@ -55,8 +64,16 @@ async def ensure_room(code: str, existing: str | None) -> str:
         return existing
     if provider() == "test":
         return f"test-{code}"
-    room = await _call("POST", "/rooms", {"name": f"dc-{code.lower()}", "template_id": settings.hms_template_id,
-                                          "region": "in", "description": "DocConnect consult"})
+    room = await _call(
+        "POST",
+        "/rooms",
+        {
+            "name": f"dc-{code.lower()}",
+            "template_id": settings.hms_template_id,
+            "region": "in",
+            "description": "DocConnect consult",
+        },
+    )
     return room["id"]
 
 

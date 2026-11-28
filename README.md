@@ -3,16 +3,16 @@
 </p>
 
 <p align="center">
-  <a href="https://docconnect-eight.vercel.app"><img src="https://img.shields.io/badge/LIVE%20DEMO-docconnect--eight.vercel.app-c9f26b?style=for-the-badge&labelColor=042616" alt="Live demo"></a>
-  <a href="docs/NuvaLyf-DocConnect-User-Manual.pdf"><img src="https://img.shields.io/badge/USER%20MANUAL-PDF-10783d?style=for-the-badge&labelColor=042616" alt="User manual"></a>
+  <a href="https://docconnect-eight.vercel.app"><img src="https://img.shields.io/badge/LIVE%20DEMO-docconnect--eight.vercel.app-99f6e4?style=for-the-badge&labelColor=0b7a78" alt="Live demo"></a>
+  <a href="docs/NuvaLyf-DocConnect-User-Manual.pdf"><img src="https://img.shields.io/badge/USER%20MANUAL-PDF-0b7a78?style=for-the-badge&labelColor=0b7a78" alt="User manual"></a>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/FastAPI-10783d?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI">
-  <img src="https://img.shields.io/badge/Next.js%2015-042616?style=flat-square&logo=nextdotjs&logoColor=white" alt="Next.js">
-  <img src="https://img.shields.io/badge/TypeScript-10783d?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript">
-  <img src="https://img.shields.io/badge/PostgreSQL-042616?style=flat-square&logo=postgresql&logoColor=white" alt="PostgreSQL">
-  <img src="https://img.shields.io/badge/Tailwind%204-10783d?style=flat-square&logo=tailwindcss&logoColor=white" alt="Tailwind">
+  <img src="https://img.shields.io/badge/FastAPI-0b7a78?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI">
+  <img src="https://img.shields.io/badge/Next.js%2015-2f7d5f?style=flat-square&logo=nextdotjs&logoColor=white" alt="Next.js">
+  <img src="https://img.shields.io/badge/TypeScript-0b7a78?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript">
+  <img src="https://img.shields.io/badge/PostgreSQL-2f7d5f?style=flat-square&logo=postgresql&logoColor=white" alt="PostgreSQL">
+  <img src="https://img.shields.io/badge/Tailwind%204-0b7a78?style=flat-square&logo=tailwindcss&logoColor=white" alt="Tailwind">
 </p>
 
 ---
@@ -128,7 +128,16 @@ npm install
 npm run dev
 ```
 
-No Postgres? No problem. Locally it falls back to SQLite. Want the real thing? `docker compose up -d` in `backend/` and set `DATABASE_URL` (see `backend/.env.example`).
+**Or skip all of that.** Everything runs from the repo root, and nothing but Docker
+needs to be installed:
+
+```bash
+npm run dev      # Postgres, Redis, API, worker and frontend, with hot reload
+npm run seed     # demo doctors, clinics and a live queue
+npm run verify   # every check CI runs: lint, types, migrations, 198 tests
+```
+
+`npm run` on its own lists the lot. See [docs/deploy/local-docker.md](docs/deploy/local-docker.md).
 
 ```bash
 # 3. tests
@@ -147,14 +156,26 @@ Browser ──► Next.js (Vercel) ──/api/*──► FastAPI (Render) ──
 
 ```
 docconnect/
-├── backend/     FastAPI · SQLAlchemy 2 (async) · slot engine · live-queue ETA · seed data · tests
-├── frontend/    Next.js 15 · TypeScript · Tailwind 4 · TanStack Query · our own UI kit
-├── docs/        Practo teardown · system design · roadmap · user manual
-├── render.yaml  one-click backend + database on Render
-└── DEPLOY.md    step-by-step deploy guide (Render + Vercel)
+├── backend/                       FastAPI · SQLAlchemy 2 (async) · Alembic · slot engine
+│   ├── app/                       routers · services · models
+│   ├── migrations/                8 revisions, the schema's only source of truth
+│   └── tests/                     134 tests
+├── frontend/                      Next.js 15 · TypeScript · Tailwind 4 · TanStack Query
+│   └── src/                       app/ (routes) · components/ · lib/ (+ 64 tests)
+├── docs/
+│   ├── deploy/                    dokploy.md · local-docker.md
+│   ├── design/                    Practo teardown · system design · tech stack · roadmap
+│   ├── ops/                       runbook.md · production-readiness.md
+│   └── screenshots/               + the user manual (PDF)
+├── docker/postgres/init/          pg_trgm · unaccent · postgis on first boot
+├── scripts/                       repo guards used by CI and pre-commit
+├── .github/workflows/             ci.yml (pull requests) · deploy.yml (push → Dokploy)
+├── docker-compose.yml             local development, hot reload
+├── docker-compose.dokploy.yml     production: API · worker · Postgres · Redis · frontend
+└── Trash/                         retired files, kept rather than deleted
 ```
 
-**Design notes:** one brand green `#10783d` on white, a single lime spark `#c9f26b` on dark green, *Bricolage Grotesque* for the shouting, *Geist* for the talking, *Geist Mono* for tokens. The clinic token ticket (notched edges, dashed perforation) is the whole visual language.
+**Design notes:** NuvaLyf teal `#0b7a78` into brand green `#2f7d5f`, light-teal `#99f6e4` as the spark on dark, zinc neutrals, *Inter* throughout. The clinic token ticket (notched edges, dashed perforation) is the whole visual language. Tokens live in [`frontend/src/app/globals.css`](frontend/src/app/globals.css).
 
 ---
 
@@ -168,7 +189,9 @@ docconnect/
 - [ ] Phone OTP login
 - [ ] ABHA / ABDM health records, care plans, Indian languages
 
-Full plan: [docs/06-feature-roadmap.md](docs/06-feature-roadmap.md) · Deploy guide: [DEPLOY.md](DEPLOY.md)
+Full plan: [docs/design/06-feature-roadmap.md](docs/design/06-feature-roadmap.md) · Production readiness: [docs/ops/production-readiness.md](docs/ops/production-readiness.md)
+
+**Deploying:** [Dokploy](docs/deploy/dokploy.md) (one compose file, CD included) · [Docker locally](docs/deploy/local-docker.md) · [Integrations](docs/deploy/integrations.md) · [Runbook](docs/ops/runbook.md)
 
 ---
 

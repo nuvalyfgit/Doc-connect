@@ -1,12 +1,12 @@
 import csv
 import io
 from datetime import date, timedelta
+from itertools import pairwise
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-
-from app.config import get_settings
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import selectinload
 
@@ -27,15 +27,29 @@ from app.models import (
 )
 from app.routers.patient import new_code
 from app.schemas import AnnounceIn, BlockIn, DoctorUpdateIn, PrescriptionIn, ScheduleIn, StatusIn, WalkInIn
-from app.serializers import appointment_out, doctor_out, iso, practice_out, prescription_out, queue_out, rx_fields
-from app.services.booking import create_walk_in, offer_freed_slot
+from app.serializers import (
+    appointment_out,
+    doctor_out,
+    iso,
+    practice_out,
+    prescription_out,
+    queue_out,
+    rx_fields,
+)
+from app.services import features, platform_settings, video
+from app.services.audit import audit
+from app.services.booking import (
+    create_walk_in,
+    offer_freed_slot,
+    record_lateness,
+    walk_in_profile,
+)
 from app.services.clock import now_local, today_local
 from app.services.doctor_stats import stats_for
-from app.services import video
-from app.services.audit import audit
-from app.services.outbox import emit
 from app.services.notify import notify, visit_completed
+from app.services.outbox import emit
 from app.services.queue import NO_SHOW_GRACE, UNDO_WINDOW, WAITING, _order_key, queue_state
+from app.services.ratelimit import limit
 
 router = APIRouter(prefix="/api/doctor", tags=["doctor"])
 
@@ -92,7 +106,11 @@ async def _own_appointment(db, doctor_id: int, appointment_id: int) -> Appointme
 
 def _rules_out(p: Practice) -> list[dict]:
     return [
-        {"weekday": r.weekday, "start_time": r.start_time.strftime("%H:%M"), "end_time": r.end_time.strftime("%H:%M")}
+        {
+            "weekday": r.weekday,
+            "start_time": r.start_time.strftime("%H:%M"),
+            "end_time": r.end_time.strftime("%H:%M"),
+        }
         for r in sorted(p.rules, key=lambda r: (r.weekday, r.start_time))
     ]
 
@@ -104,7 +122,7 @@ async def me(doctor: CurrentDoctor, db: DB):
     return {
         **doctor_out(doctor, stats),
         "email": doctor.user.email,
-        "commission_pct": get_settings().marketplace_commission_pct,
+        "commission_pct": await platform_settings.get_int(db, "marketplace_commission_pct"),
         "practices": [{**practice_out(p), "rules": _rules_out(p)} for p in practices],
     }
 
@@ -119,9 +137,13 @@ async def update_me(body: DoctorUpdateIn, doctor: CurrentDoctor, db: DB):
 
 @router.post("/practices/video", status_code=201)
 async def add_video_practice(body: VideoPracticeIn, doctor: CurrentDoctor, db: DB):
+    # No point letting a doctor publish video availability patients cannot book.
+    features.require("video_consults")
     if any(p.mode == ConsultMode.video for p in await _practices(db, doctor.id)):
         raise HTTPException(409, "You already offer video consults")
-    p = Practice(doctor_id=doctor.id, mode=ConsultMode.video, fee=max(0, body.fee), slot_minutes=body.slot_minutes)
+    p = Practice(
+        doctor_id=doctor.id, mode=ConsultMode.video, fee=max(0, body.fee), slot_minutes=body.slot_minutes
+    )
     db.add(p)
     await db.commit()
     return {"id": p.id}
@@ -134,7 +156,12 @@ async def stats(doctor: CurrentDoctor, db: DB):
     s = (await stats_for(db, [doctor.id]))[doctor.id]
 
     async def count(*where):
-        return await db.scalar(select(func.count(Appointment.id)).where(Appointment.doctor_id == doctor.id, *where)) or 0
+        return (
+            await db.scalar(
+                select(func.count(Appointment.id)).where(Appointment.doctor_id == doctor.id, *where)
+            )
+            or 0
+        )
 
     earnings = await db.scalar(
         select(func.coalesce(func.sum(Appointment.fee), 0)).where(
@@ -143,12 +170,42 @@ async def stats(doctor: CurrentDoctor, db: DB):
             Appointment.visit_date >= month_start,
         )
     )
-    week = []
-    for i in range(6, -1, -1):
-        d = today - timedelta(days=i)
-        week.append({"date": d.isoformat(), "count": await count(Appointment.visit_date == d, Appointment.status != AppointmentStatus.cancelled)})
+    # Task P2-09: this was seven sequential COUNTs, one per day. One GROUP BY instead,
+    # then the days are filled in so a quiet day shows as zero rather than vanishing
+    # and compressing the chart.
+    week_start = today - timedelta(days=6)
+    week_rows = (
+        await db.execute(
+            select(Appointment.visit_date, func.count(Appointment.id))
+            .where(
+                Appointment.doctor_id == doctor.id,
+                Appointment.visit_date >= week_start,
+                Appointment.visit_date <= today,
+                Appointment.status != AppointmentStatus.cancelled,
+            )
+            .group_by(Appointment.visit_date)
+        )
+    ).all()
+    # ruff would prefer dict(week_rows); mypy rejects it, because a SQLAlchemy Row
+    # behaves like a tuple at runtime but is not typed as one. The two tools disagree
+    # and the type checker wins: unpacking is explicit about the shape either way.
+    per_day: dict[date, int] = {  # noqa: C416
+        visit_date: count for visit_date, count in week_rows
+    }
+    week = [
+        {
+            "date": (d := week_start + timedelta(days=i)).isoformat(),
+            "count": per_day.get(d, 0),
+        }
+        for i in range(7)
+    ]
     money = await db.execute(
-        select(Appointment.channel, func.count(Appointment.id), func.coalesce(func.sum(Appointment.fee), 0), func.coalesce(func.sum(Appointment.commission), 0))
+        select(
+            Appointment.channel,
+            func.count(Appointment.id),
+            func.coalesce(func.sum(Appointment.fee), 0),
+            func.coalesce(func.sum(Appointment.commission), 0),
+        )
         .where(
             Appointment.doctor_id == doctor.id,
             Appointment.status == AppointmentStatus.completed,
@@ -160,8 +217,12 @@ async def stats(doctor: CurrentDoctor, db: DB):
     return {
         "by_channel_month": by_channel,
         "month_commission": sum(v["commission"] for v in by_channel.values()),
-        "today_total": await count(Appointment.visit_date == today, Appointment.status != AppointmentStatus.cancelled),
-        "today_done": await count(Appointment.visit_date == today, Appointment.status == AppointmentStatus.completed),
+        "today_total": await count(
+            Appointment.visit_date == today, Appointment.status != AppointmentStatus.cancelled
+        ),
+        "today_done": await count(
+            Appointment.visit_date == today, Appointment.status == AppointmentStatus.completed
+        ),
         "upcoming": await count(Appointment.visit_date > today, Appointment.status.in_(ACTIVE_STATUSES)),
         "month_earnings": int(earnings or 0),
         "rating": s.rating,
@@ -173,6 +234,17 @@ async def stats(doctor: CurrentDoctor, db: DB):
 
 
 # ---------------------------------------------------------------- live queue
+
+
+async def _queue_changed(practice_id: int, day: date) -> None:
+    """Drop the cached public queue after a change (task P2-15).
+
+    Called from every write that alters the line, so the waiting-room TV reflects a
+    doctor's action immediately instead of within the cache TTL.
+    """
+    from app.services import cache
+
+    await cache.invalidate_queue(practice_id, day)
 
 
 @router.get("/queue")
@@ -206,7 +278,9 @@ def _ensure_open(s: QueueSession) -> None:
 
 def _ensure_no_notice(s: QueueSession) -> None:
     if s.paused_until:
-        raise HTTPException(409, "You've posted a running-late notice. Tap \"I'm back\" to clear it before calling patients.")
+        raise HTTPException(
+            409, "You've posted a running-late notice. Tap \"I'm back\" to clear it before calling patients."
+        )
 
 
 @router.post("/queue/start")
@@ -218,6 +292,7 @@ async def start_session(body: PracticeRef, doctor: CurrentDoctor, db: DB):
         s.started_at = now_local()
     s.ended_at = None
     await db.commit()
+    await _queue_changed(p.id, today_local())
     return await get_queue(doctor, db, p.id)
 
 
@@ -227,6 +302,7 @@ async def end_session(body: PracticeRef, doctor: CurrentDoctor, db: DB):
     s = await _session(db, p.id, today_local())
     s.ended_at = now_local()
     await db.commit()
+    await _queue_changed(p.id, today_local())
     return await get_queue(doctor, db, p.id)
 
 
@@ -245,7 +321,8 @@ async def call_next(body: CallNextIn, doctor: CurrentDoctor, db: DB):
 
     appts = list(
         await db.scalars(
-            select(Appointment).where(Appointment.practice_id == p.id, Appointment.visit_date == today)
+            select(Appointment)
+            .where(Appointment.practice_id == p.id, Appointment.visit_date == today)
             .options(selectinload(Appointment.patient))
         )
     )
@@ -261,10 +338,16 @@ async def call_next(body: CallNextIn, doctor: CurrentDoctor, db: DB):
         if a.status == AppointmentStatus.in_consult:
             a.status = AppointmentStatus.completed
             a.completed_at = now
+            record_lateness(a)
             await visit_completed(db, a, doctor.user.full_name)
             await video.close_room(a.video_room_id)
-            await emit(db, "appointment.completed", a.id, {"appointment_id": a.id, "code": a.code, "completed_at": now.isoformat()},
-                       a.patient.user_id if a.patient else None)
+            await emit(
+                db,
+                "appointment.completed",
+                a.id,
+                {"appointment_id": a.id, "code": a.code, "completed_at": now.isoformat()},
+                a.patient.user_id if a.patient else None,
+            )
     if nxt:
         nxt.status = AppointmentStatus.in_consult
         nxt.started_at = now
@@ -272,6 +355,7 @@ async def call_next(body: CallNextIn, doctor: CurrentDoctor, db: DB):
         nxt.prev_status = None
         nxt.undo_until = None
     await db.commit()
+    await _queue_changed(p.id, today)
     res = await get_queue(doctor, db, p.id)
     res["no_one_arrived"] = nxt is None and bool(waiting)
     return res
@@ -283,11 +367,10 @@ async def add_walk_in(body: WalkInIn, doctor: CurrentDoctor, db: DB):
     if p.mode != ConsultMode.in_clinic:
         raise HTTPException(422, "Walk-ins are only for in-clinic practices")
     _ensure_open(await _session(db, p.id, today_local()))
-    profile = PatientProfile(name=body.name.strip(), phone=body.phone, relation="self")
-    db.add(profile)
-    await db.flush()
+    profile = await walk_in_profile(db, body.name, body.phone)
     await create_walk_in(db, p, profile, code=new_code(), reason=body.reason)
     await db.commit()
+    await _queue_changed(p.id, today_local())
     return await get_queue(doctor, db, p.id)
 
 
@@ -312,8 +395,11 @@ async def list_appointments(
     if status:
         stmt = stmt.where(Appointment.status == status)
     asc = scope in ("today", "upcoming")
-    order = (Appointment.visit_date.asc(), Appointment.start_at.asc()) if asc else (
-        Appointment.visit_date.desc(), Appointment.start_at.desc())
+    order = (
+        (Appointment.visit_date.asc(), Appointment.start_at.asc())
+        if asc
+        else (Appointment.visit_date.desc(), Appointment.start_at.desc())
+    )
     rows = await db.scalars(stmt.order_by(*order).limit(300))
     return [appointment_out(a, with_doctor=False) for a in rows]
 
@@ -348,7 +434,10 @@ async def appointment_detail(appointment_id: int, doctor: CurrentDoctor, db: DB)
 _TRANSITIONS = {
     "check_in": ({AppointmentStatus.confirmed}, AppointmentStatus.checked_in),
     "start": ({AppointmentStatus.confirmed, AppointmentStatus.checked_in}, AppointmentStatus.in_consult),
-    "complete": ({AppointmentStatus.in_consult, AppointmentStatus.checked_in, AppointmentStatus.confirmed}, AppointmentStatus.completed),
+    "complete": (
+        {AppointmentStatus.in_consult, AppointmentStatus.checked_in, AppointmentStatus.confirmed},
+        AppointmentStatus.completed,
+    ),
     "no_show": ({AppointmentStatus.confirmed, AppointmentStatus.checked_in}, AppointmentStatus.no_show),
     "cancel": ({AppointmentStatus.confirmed, AppointmentStatus.checked_in}, AppointmentStatus.cancelled),
 }
@@ -374,9 +463,14 @@ async def change_status(appointment_id: int, body: StatusIn, doctor: CurrentDoct
 
     allowed, target = _TRANSITIONS[body.action]
     if a.status not in allowed:
-        raise HTTPException(409, f"Can't {body.action.replace('_', ' ')} an appointment that is {a.status.value.replace('_', ' ')}")
+        raise HTTPException(
+            409,
+            f"Can't {body.action.replace('_', ' ')} an appointment that is {a.status.value.replace('_', ' ')}",
+        )
     session = await db.scalar(
-        select(QueueSession).where(QueueSession.practice_id == a.practice_id, QueueSession.visit_date == a.visit_date)
+        select(QueueSession).where(
+            QueueSession.practice_id == a.practice_id, QueueSession.visit_date == a.visit_date
+        )
     )
     if target == AppointmentStatus.no_show:
         if a.visit_date != today_local() or not (session and session.started_at):
@@ -409,6 +503,7 @@ async def change_status(appointment_id: int, body: StatusIn, doctor: CurrentDoct
     if target == AppointmentStatus.completed:
         a.started_at = a.started_at or now
         a.completed_at = now
+        record_lateness(a)
         await visit_completed(db, a, doctor.user.full_name)
         await video.close_room(a.video_room_id)
     if target == AppointmentStatus.cancelled:
@@ -417,14 +512,26 @@ async def change_status(appointment_id: int, body: StatusIn, doctor: CurrentDoct
     a.status = target
     if target == AppointmentStatus.cancelled:
         await db.flush()
-        await notify(db, a.patient.user_id, "cancelled", f"{doctor.user.full_name} cancelled your visit",
-                     "Sorry about that. Tap to pick another time.", f"/doctors/{doctor.id}")
+        await notify(
+            db,
+            a.patient.user_id,
+            "cancelled",
+            f"{doctor.user.full_name} cancelled your visit",
+            "Sorry about that. Tap to pick another time.",
+            f"/doctors/{doctor.id}",
+        )
         await offer_freed_slot(db, a, doctor.user.full_name)
     await audit(db, doctor.user_id, f"visit.{body.action}", "appointment", a.id, {"to": target.value})
     if target in (AppointmentStatus.completed, AppointmentStatus.cancelled, AppointmentStatus.no_show):
-        await emit(db, f"appointment.{target.value}", a.id, {"appointment_id": a.id, "code": a.code, "status": target.value},
-                   a.patient.user_id if a.patient else None)
+        await emit(
+            db,
+            f"appointment.{target.value}",
+            a.id,
+            {"appointment_id": a.id, "code": a.code, "status": target.value},
+            a.patient.user_id if a.patient else None,
+        )
     await db.commit()
+    await _queue_changed(a.practice_id, a.visit_date)
     return appointment_out(await _own_appointment(db, doctor.id, a.id), with_doctor=False)
 
 
@@ -470,12 +577,22 @@ async def share_prescription(appointment_id: int, doctor: CurrentDoctor, db: DB)
     rx.finalized_at = now
     db.add(PrescriptionVersion(prescription_id=rx.id, version=rx.version, data=rx_fields(rx)))
     await audit(db, doctor.user_id, "prescription.share", "appointment", a.id, {"version": rx.version})
-    await emit(db, "prescription.shared", a.id, {"appointment_id": a.id, "version": rx.version, **rx_fields(rx)},
-               a.patient.user_id)
+    await emit(
+        db,
+        "prescription.shared",
+        a.id,
+        {"appointment_id": a.id, "version": rx.version, **rx_fields(rx)},
+        a.patient.user_id,
+    )
     first = rx.version == 1
-    await notify(db, a.patient.user_id, "prescription",
-                 f"{'Your prescription' if first else 'An updated prescription'} from {doctor.user.full_name}",
-                 "Open it any time from your visit. You can print or save it as a PDF.", f"/appointments/{a.id}")
+    await notify(
+        db,
+        a.patient.user_id,
+        "prescription",
+        f"{'Your prescription' if first else 'An updated prescription'} from {doctor.user.full_name}",
+        "Open it any time from your visit. You can print or save it as a PDF.",
+        f"/appointments/{a.id}",
+    )
     await db.commit()
     a = await _own_appointment(db, doctor.id, appointment_id)
     return prescription_out(a.prescription)
@@ -495,7 +612,10 @@ async def get_schedule(practice_id: int, doctor: CurrentDoctor, db: DB):
     return {
         "practice": practice_out(p),
         "rules": _rules_out(p),
-        "blocks": [{"id": b.id, "start_at": iso(b.start_at), "end_at": iso(b.end_at), "reason": b.reason} for b in blocks],
+        "blocks": [
+            {"id": b.id, "start_at": iso(b.start_at), "end_at": iso(b.end_at), "reason": b.reason}
+            for b in blocks
+        ],
     }
 
 
@@ -509,12 +629,14 @@ async def put_schedule(practice_id: int, body: ScheduleIn, doctor: CurrentDoctor
         by_day.setdefault(r.weekday, []).append(r)
     for rules in by_day.values():
         rules.sort(key=lambda r: r.start_time)
-        for a, b in zip(rules, rules[1:]):
+        for a, b in pairwise(rules):
             if b.start_time < a.end_time:
                 raise HTTPException(422, "Two sessions on the same day overlap")
     await db.execute(delete(ScheduleRule).where(ScheduleRule.practice_id == p.id))
     for r in body.rules:
-        db.add(ScheduleRule(practice_id=p.id, weekday=r.weekday, start_time=r.start_time, end_time=r.end_time))
+        db.add(
+            ScheduleRule(practice_id=p.id, weekday=r.weekday, start_time=r.start_time, end_time=r.end_time)
+        )
     if body.slot_minutes:
         p.slot_minutes = body.slot_minutes
     if body.fee is not None:
@@ -537,7 +659,9 @@ async def add_block(practice_id: int, body: BlockIn, doctor: CurrentDoctor, db: 
 @router.delete("/practices/{practice_id}/blocks/{block_id}")
 async def remove_block(practice_id: int, block_id: int, doctor: CurrentDoctor, db: DB):
     p = await _own_practice(db, doctor.id, practice_id)
-    await db.execute(delete(ScheduleBlock).where(ScheduleBlock.id == block_id, ScheduleBlock.practice_id == p.id))
+    await db.execute(
+        delete(ScheduleBlock).where(ScheduleBlock.id == block_id, ScheduleBlock.practice_id == p.id)
+    )
     await db.commit()
     return await get_schedule(practice_id, doctor, db)
 
@@ -566,8 +690,14 @@ async def announce(body: AnnounceIn, doctor: CurrentDoctor, db: DB):
             q = await queue_state(db, p, today)
             for e in q.waiting:
                 eta = e.eta.strftime("%I:%M %p").lstrip("0")
-                await notify(db, e.appointment.patient.user_id, "back", f"{name} is back",
-                             f"The queue is moving again. Your expected time is {eta}.", f"/appointments/{e.appointment.id}")
+                await notify(
+                    db,
+                    e.appointment.patient.user_id,
+                    "back",
+                    f"{name} is back",
+                    f"The queue is moving again. Your expected time is {eta}.",
+                    f"/appointments/{e.appointment.id}",
+                )
     elif body.kind == "delay":
         if body.minutes < 5:
             raise HTTPException(422, "Pick a delay of at least 5 minutes")
@@ -577,8 +707,14 @@ async def announce(body: AnnounceIn, doctor: CurrentDoctor, db: DB):
         q = await queue_state(db, p, today)
         for e in q.waiting:
             eta = e.eta.strftime("%I:%M %p").lstrip("0")
-            await notify(db, e.appointment.patient.user_id, "delay", f"{name} is running about {body.minutes} min late",
-                         f"Your new expected time is {eta}. {msg}".strip(), f"/appointments/{e.appointment.id}")
+            await notify(
+                db,
+                e.appointment.patient.user_id,
+                "delay",
+                f"{name} is running about {body.minutes} min late",
+                f"Your new expected time is {eta}. {msg}".strip(),
+                f"/appointments/{e.appointment.id}",
+            )
     else:  # closed: a real closure, so make it deliberate
         if len(msg) < 3:
             raise HTTPException(422, "Give a reason. Patients will see it.")
@@ -586,36 +722,51 @@ async def announce(body: AnnounceIn, doctor: CurrentDoctor, db: DB):
             raise HTTPException(422, "Type CLOSE to confirm")
         in_room = await db.scalar(
             select(Appointment.id).where(
-                Appointment.practice_id == p.id, Appointment.visit_date == today,
+                Appointment.practice_id == p.id,
+                Appointment.visit_date == today,
                 Appointment.status == AppointmentStatus.in_consult,
             )
         )
         if in_room:
-            raise HTTPException(409, "A patient is with you right now. Finish their consult before closing the day.")
+            raise HTTPException(
+                409, "A patient is with you right now. Finish their consult before closing the day."
+            )
         appts = await db.scalars(
             select(Appointment)
-            .where(Appointment.practice_id == p.id, Appointment.visit_date == today, Appointment.status.in_(WAITING))
+            .where(
+                Appointment.practice_id == p.id,
+                Appointment.visit_date == today,
+                Appointment.status.in_(WAITING),
+            )
             .options(selectinload(Appointment.patient))
         )
         for a in appts:
             a.status = AppointmentStatus.cancelled
             a.cancelled_at = now
             a.cancel_reason = f"Clinic closed today: {msg}"
-            await notify(db, a.patient.user_id, "closed", f"{name}'s clinic is closed today",
-                         (msg + " " if msg else "") + "Your visit is cancelled. Tap to pick a new time.", f"/doctors/{doctor.id}")
+            await notify(
+                db,
+                a.patient.user_id,
+                "closed",
+                f"{name}'s clinic is closed today",
+                (msg + " " if msg else "") + "Your visit is cancelled. Tap to pick a new time.",
+                f"/doctors/{doctor.id}",
+            )
         await audit(db, doctor.user_id, "day.close", "practice", p.id, {"reason": msg})
         s.closed_at = now
         s.ended_at = now
         s.paused_until = None
         s.notice = msg or "Clinic closed today"
     await db.commit()
+    await _queue_changed(p.id, today)
     return await get_queue(doctor, db, p.id)
 
 
 # ---------------------------------------------------------------- your patients are yours
 
 
-@router.get("/patients/export")
+# Bulk export of patient contact details: deliberately slow to abuse (task P0-29).
+@router.get("/patients/export", dependencies=[Depends(limit("patient_export", 5, 3600))])
 async def export_patients(doctor: CurrentDoctor, db: DB):
     """Download every patient you've seen. No lock-in."""
     rows = await db.execute(
@@ -626,15 +777,42 @@ async def export_patients(doctor: CurrentDoctor, db: DB):
         .group_by(PatientProfile.id)
         .order_by(func.max(Appointment.visit_date).desc())
     )
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(["name", "phone", "email", "visits", "last_visit"])
-    for prof, n, last in rows:
-        w.writerow([prof.name, prof.phone or (prof.user.phone if prof.user else "") or "", prof.user.email if prof.user else "", n, last.isoformat() if last else ""])
-    return Response(
-        buf.getvalue(),
+
+    # Task P2-13: this built the whole file in memory. A doctor with tens of thousands
+    # of patients would have held all of it at once, and the client saw nothing until
+    # the last row was formatted. Streamed in chunks instead, so memory is flat and the
+    # download starts immediately.
+    def rows_as_csv():
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["name", "phone", "email", "visits", "last_visit"])
+        for prof, n, last in rows:
+            w.writerow(
+                [
+                    prof.name,
+                    prof.phone or (prof.user.phone if prof.user else "") or "",
+                    prof.user.email if prof.user else "",
+                    n,
+                    last.isoformat() if last else "",
+                ]
+            )
+            # Hand off roughly every 64 KB rather than per row, which would mean a
+            # write syscall per patient.
+            if buf.tell() > 65536:
+                yield buf.getvalue()
+                buf.seek(0)
+                buf.truncate(0)
+        if buf.tell():
+            yield buf.getvalue()
+
+    return StreamingResponse(
+        rows_as_csv(),
         media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="patients-{doctor.slug or doctor.id}.csv"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="patients-{doctor.slug or doctor.id}.csv"',
+            # This is a list of patients: it must not sit in any shared cache.
+            "Cache-Control": "private, no-store",
+        },
     )
 
 
@@ -644,18 +822,28 @@ async def export_patients(doctor: CurrentDoctor, db: DB):
 @router.post("/appointments/{appointment_id}/video/join")
 async def doctor_video_join(appointment_id: int, doctor: CurrentDoctor, db: DB):
     """Join the patient's video room. Starts the consult if it hasn't started yet."""
+    features.require("video_consults")
     a = await _own_appointment(db, doctor.id, appointment_id)
     if a.mode != ConsultMode.video:
         raise HTTPException(409, "This isn't a video consult")
-    if a.status not in (AppointmentStatus.confirmed, AppointmentStatus.checked_in, AppointmentStatus.in_consult):
+    if a.status not in (
+        AppointmentStatus.confirmed,
+        AppointmentStatus.checked_in,
+        AppointmentStatus.in_consult,
+    ):
         raise HTTPException(409, "This consult isn't active")
     if a.visit_date != today_local():
         raise HTTPException(409, "You can join on the day of the consult")
     now = now_local()
     if a.status != AppointmentStatus.in_consult:
-        busy = await db.scalar(select(Appointment.id).where(
-            Appointment.practice_id == a.practice_id, Appointment.visit_date == a.visit_date,
-            Appointment.status == AppointmentStatus.in_consult, Appointment.id != a.id))
+        busy = await db.scalar(
+            select(Appointment.id).where(
+                Appointment.practice_id == a.practice_id,
+                Appointment.visit_date == a.visit_date,
+                Appointment.status == AppointmentStatus.in_consult,
+                Appointment.id != a.id,
+            )
+        )
         if busy:
             raise HTTPException(409, "Finish the current patient first")
         session = await _session(db, a.practice_id, a.visit_date)
@@ -669,11 +857,22 @@ async def doctor_video_join(appointment_id: int, doctor: CurrentDoctor, db: DB):
         a.video_room_id = await video.ensure_room(a.code, a.video_room_id)
         url = await video.join_url(a.video_room_id, "doctor")
     except video.VideoError as e:
-        raise HTTPException(503, str(e))
+        raise HTTPException(503, str(e)) from e
     if not a.doctor_joined_at:
         a.doctor_joined_at = now
-        await notify(db, a.patient.user_id, "video", f"{doctor.user.full_name} has joined your video consult",
-                     "Join now from your visit page.", f"/appointments/{a.id}")
+        await notify(
+            db,
+            a.patient.user_id,
+            "video",
+            f"{doctor.user.full_name} has joined your video consult",
+            "Join now from your visit page.",
+            f"/appointments/{a.id}",
+        )
     await db.commit()
-    return {"provider": video.provider(), "url": url, "room_id": a.video_room_id, "role": "doctor",
-            "patient_waiting": a.patient_joined_at is not None}
+    return {
+        "provider": video.provider(),
+        "url": url,
+        "room_id": a.video_room_id,
+        "role": "doctor",
+        "patient_waiting": a.patient_joined_at is not None,
+    }

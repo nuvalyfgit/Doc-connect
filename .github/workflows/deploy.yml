@@ -1,0 +1,265 @@
+# Deploy to Dokploy, but only when the tests that matter pass.
+#
+# Shape of the pipeline:
+#
+#   push to main ──► gate (critical tests, lint, types, migrations, frontend build)
+#                      └─ pass ──► deploy (tell Dokploy to pull and rebuild)
+#                                    └──► verify (poll the live site until it answers)
+#                                           └──► full-suite (the rest, reported after)
+#
+# The gate runs the `critical` subset — around 45 tests in under two minutes — not the
+# whole suite. The full suite is the *pull request* gate in ci.yml, so by the time a
+# commit reaches main it has already passed everything; re-running six minutes of tests
+# before every deploy buys very little and makes shipping a fix slow, which is its own
+# risk. The full suite still runs here, after the deploy, so a regression that somehow
+# reached main is reported rather than silently ignored.
+#
+# IMPORTANT: turn OFF Dokploy's own "Auto Deploy" for this service. If it is on, Dokploy
+# deploys the moment you push and this workflow's gate becomes decorative.
+
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+    # Documentation-only changes do not need a rebuild.
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - ".github/ISSUE_TEMPLATE/**"
+  # Lets you redeploy the current main without an empty commit.
+  workflow_dispatch:
+    inputs:
+      skip_tests:
+        description: "Deploy without running the gate (emergencies only)"
+        type: boolean
+        default: false
+
+# One deploy at a time, and never cancel one halfway through.
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.11.9"
+  NODE_VERSION: "20"
+
+jobs:
+  gate:
+    name: Gate — critical tests
+    if: ${{ !inputs.skip_tests }}
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: docconnect
+          POSTGRES_PASSWORD: docconnect
+          POSTGRES_DB: docconnect
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U docconnect"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.txt
+
+      - name: Install backend
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Lint and types
+        working-directory: backend
+        run: |
+          ruff check --output-format=github .
+          ruff format --check .
+          mypy app
+
+      - name: The seeder must not be reachable on start-up
+        # It calls drop_all(). This is the check that stops a restart destroying the
+        # database (task P0-01), so it runs before anything is deployed.
+        run: |
+          pip install pyyaml
+          python scripts/check_no_seeder_in_startup.py
+
+      - name: Critical tests
+        working-directory: backend
+        env:
+          ENVIRONMENT: test
+        run: python -m pytest -m critical -q
+
+      - name: Migrations apply to an empty database and match the models
+        working-directory: backend
+        env:
+          # A real PostgreSQL, because the migrations use CONCURRENTLY, trigger
+          # functions and pg_trgm — none of which SQLite would exercise.
+          DATABASE_URL: postgresql+asyncpg://docconnect:docconnect@localhost:5432/docconnect
+          ENVIRONMENT: test
+        run: |
+          alembic upgrade head
+          alembic check
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run lint
+          npm run typecheck
+          npm run test
+
+      - name: Frontend production build
+        # The last chance to catch a build error before Dokploy hits the same one,
+        # where it would fail the deploy instead of the pipeline.
+        working-directory: frontend
+        env:
+          NEXT_PUBLIC_SITE_URL: ${{ vars.PUBLIC_URL || 'http://localhost:3000' }}
+          API_URL: http://backend:8000
+        run: npm run build
+
+  deploy:
+    name: Deploy to Dokploy
+    needs: [gate]
+    # Runs when the gate passed, or when it was deliberately skipped.
+    if: ${{ always() && (needs.gate.result == 'success' || inputs.skip_tests) }}
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ vars.PUBLIC_URL }}
+    steps:
+      - name: Trigger the deployment
+        env:
+          # Preferred: the webhook URL from the service's deployment logs in Dokploy.
+          WEBHOOK_URL: ${{ secrets.DOKPLOY_WEBHOOK_URL }}
+          # Alternative: API token + the service id. The deploy endpoint path differs
+          # between Dokploy versions, so it is a variable rather than hard-coded —
+          # check your instance's /swagger and set DOKPLOY_DEPLOY_PATH to match.
+          DOKPLOY_URL: ${{ secrets.DOKPLOY_URL }}
+          DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
+          DOKPLOY_COMPOSE_ID: ${{ secrets.DOKPLOY_COMPOSE_ID }}
+          DEPLOY_PATH: ${{ vars.DOKPLOY_DEPLOY_PATH || '/api/compose.deploy' }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "${WEBHOOK_URL:-}" ]; then
+            echo "Triggering via webhook."
+            # Dokploy does not document the method; POST is what a git provider sends.
+            code=$(curl -sS -o /tmp/out.txt -w '%{http_code}' -X POST \
+              -H 'Content-Type: application/json' \
+              -d "{\"ref\":\"refs/heads/main\",\"after\":\"${GITHUB_SHA}\"}" \
+              "$WEBHOOK_URL") || true
+            if [ "$code" = "404" ] || [ "$code" = "405" ]; then
+              echo "POST returned $code; retrying as GET."
+              code=$(curl -sS -o /tmp/out.txt -w '%{http_code}' "$WEBHOOK_URL")
+            fi
+
+          elif [ -n "${DOKPLOY_API_KEY:-}" ] && [ -n "${DOKPLOY_COMPOSE_ID:-}" ]; then
+            echo "Triggering via the API at ${DEPLOY_PATH}."
+            code=$(curl -sS -o /tmp/out.txt -w '%{http_code}' -X POST \
+              "${DOKPLOY_URL%/}${DEPLOY_PATH}" \
+              -H 'accept: application/json' \
+              -H 'Content-Type: application/json' \
+              -H "x-api-key: ${DOKPLOY_API_KEY}" \
+              -d "{\"composeId\":\"${DOKPLOY_COMPOSE_ID}\"}")
+
+          else
+            echo "::error::No Dokploy credentials configured. Set either" \
+                 "DOKPLOY_WEBHOOK_URL, or DOKPLOY_URL + DOKPLOY_API_KEY +" \
+                 "DOKPLOY_COMPOSE_ID. See docs/deploy/dokploy.md."
+            exit 1
+          fi
+
+          echo "HTTP $code"
+          head -c 2000 /tmp/out.txt || true
+          echo
+          case "$code" in
+            2*) echo "Deployment accepted." ;;
+            *)  echo "::error::Dokploy refused the deploy request (HTTP $code)." ; exit 1 ;;
+          esac
+
+  verify:
+    name: Verify the live site
+    needs: [deploy]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wait for the new release to answer
+        env:
+          PUBLIC_URL: ${{ vars.PUBLIC_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PUBLIC_URL:-}" ]; then
+            echo "::warning::PUBLIC_URL variable is not set, so the deploy cannot be" \
+                 "verified. Add it under Settings -> Variables."
+            exit 0
+          fi
+
+          # Dokploy rebuilds the images, so give it real time before deciding it failed.
+          echo "Polling ${PUBLIC_URL}/api/ready for up to 10 minutes..."
+          for attempt in $(seq 1 60); do
+            code=$(curl -sS -o /tmp/ready.json -w '%{http_code}' --max-time 15 \
+              "${PUBLIC_URL}/api/ready" || echo "000")
+            if [ "$code" = "200" ]; then
+              echo "Ready after ~$((attempt * 10))s:"
+              cat /tmp/ready.json
+              exit 0
+            fi
+            echo "  attempt ${attempt}: HTTP ${code}"
+            sleep 10
+          done
+
+          echo "::error::The site did not become ready within 10 minutes."
+          echo "Last response:"; cat /tmp/ready.json || true
+          echo "Check the deployment logs in Dokploy. A failed migration fails the"
+          echo "deploy and leaves the previous release serving, which is intended."
+          exit 1
+
+      - name: Smoke-test the public paths
+        env:
+          PUBLIC_URL: ${{ vars.PUBLIC_URL }}
+        if: ${{ vars.PUBLIC_URL != '' }}
+        run: |
+          set -euo pipefail
+          fail=0
+          for path in / /doctors /robots.txt /sitemap.xml /api/health; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "${PUBLIC_URL}${path}")
+            printf '%-16s %s\n' "$path" "$code"
+            case "$code" in 2*|3*) ;; *) fail=1 ;; esac
+          done
+          [ "$fail" = "0" ] || { echo "::error::A public path is not serving."; exit 1; }
+
+  full-suite:
+    name: Full suite (post-deploy)
+    needs: [deploy]
+    # Reported, not gating: everything here already passed on the pull request. This
+    # catches the case where something reached main another way.
+    if: ${{ always() && needs.deploy.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - working-directory: backend
+        run: pip install -r requirements.txt
+      - name: Every backend test
+        working-directory: backend
+        env:
+          ENVIRONMENT: test
+        run: python -m pytest -q

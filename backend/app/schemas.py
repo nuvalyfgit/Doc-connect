@@ -138,9 +138,12 @@ class ClinicIn(BaseModel):
     is_active: bool = True
 
 
-class VerifyIn(BaseModel):
-    status: Literal["verified", "rejected", "pending"]
-    reason: str = Field(default="", max_length=300)
+class MfaVerifyIn(BaseModel):
+    """Second half of an administrator sign-in (task P0-28). The code may be a TOTP
+    code or a recovery code, so it is not constrained to 6 digits here."""
+
+    mfa_token: str = Field(min_length=10, max_length=2048)
+    code: str = Field(min_length=6, max_length=20)
 
 
 class OtpRequestIn(BaseModel):
@@ -165,19 +168,6 @@ class IdentityIn(BaseModel):
     gender: Literal["female", "male", "other"] | None = None
     languages: list[str] = Field(default_factory=list, max_length=10)
     bio: str = Field(default="", max_length=1000)
-
-
-class WorkplaceIn(BaseModel):
-    kind: Literal["own_clinic", "hospital", "visiting"]
-    name: str = Field(min_length=3, max_length=160)
-    address: str = Field(min_length=5, max_length=255)
-    locality: str = Field(min_length=2, max_length=80)
-    city: str = Field(min_length=2, max_length=80)
-    phone: str | None = Field(default=None, max_length=20)
-    hfr_id: str | None = Field(default=None, max_length=20)
-    official_email: str | None = Field(default=None, max_length=255)
-    owner_phone: str | None = Field(default=None, max_length=20)
-    proof_note: str = Field(default="", max_length=300)
 
 
 class PracticeCreateIn(BaseModel):

@@ -24,28 +24,77 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.models import Doctor, DoctorDocument, Practice, VerificationStatus, Workplace, WorkplaceStatus
+from app.services import storage
 from app.services.clock import now_local
 
 settings = get_settings()
 
 SYSTEMS = {
-    "allopathy": {"label": "Allopathy (modern medicine)", "register": "NMC Indian Medical Register", "degree": "MBBS",
-                  "lookup": "https://www.nmc.org.in/information-desk/indian-medical-register/", "council": "{} Medical Council"},
-    "dentistry": {"label": "Dentistry", "register": "DCI Dentists Register", "degree": "BDS",
-                  "lookup": "https://dciindia.gov.in/", "council": "{} State Dental Council"},
-    "homoeopathy": {"label": "Homoeopathy", "register": "NCH Central Register of Homoeopathy", "degree": "BHMS",
-                    "lookup": "https://nchindia.gov.in/", "council": "{} Board of Homoeopathic Medicine"},
+    "allopathy": {
+        "label": "Allopathy (modern medicine)",
+        "register": "NMC Indian Medical Register",
+        "degree": "MBBS",
+        "lookup": "https://www.nmc.org.in/information-desk/indian-medical-register/",
+        "council": "{} Medical Council",
+    },
+    "dentistry": {
+        "label": "Dentistry",
+        "register": "DCI Dentists Register",
+        "degree": "BDS",
+        "lookup": "https://dciindia.gov.in/",
+        "council": "{} State Dental Council",
+    },
+    "homoeopathy": {
+        "label": "Homoeopathy",
+        "register": "NCH Central Register of Homoeopathy",
+        "degree": "BHMS",
+        "lookup": "https://nchindia.gov.in/",
+        "council": "{} Board of Homoeopathic Medicine",
+    },
 }
 STATES = [
-    "Andhra Pradesh", "Arunachal Pradesh", "Assam", "Bihar", "Chhattisgarh", "Goa", "Gujarat", "Haryana", "Himachal Pradesh",
-    "Jharkhand", "Karnataka", "Kerala", "Madhya Pradesh", "Maharashtra", "Manipur", "Meghalaya", "Mizoram", "Nagaland", "Odisha",
-    "Punjab", "Rajasthan", "Sikkim", "Tamil Nadu", "Telangana", "Tripura", "Uttar Pradesh", "Uttarakhand", "West Bengal",
-    "Andaman and Nicobar Islands", "Chandigarh", "Dadra and Nagar Haveli and Daman and Diu", "Delhi", "Jammu and Kashmir",
-    "Ladakh", "Lakshadweep", "Puducherry",
+    "Andhra Pradesh",
+    "Arunachal Pradesh",
+    "Assam",
+    "Bihar",
+    "Chhattisgarh",
+    "Goa",
+    "Gujarat",
+    "Haryana",
+    "Himachal Pradesh",
+    "Jharkhand",
+    "Karnataka",
+    "Kerala",
+    "Madhya Pradesh",
+    "Maharashtra",
+    "Manipur",
+    "Meghalaya",
+    "Mizoram",
+    "Nagaland",
+    "Odisha",
+    "Punjab",
+    "Rajasthan",
+    "Sikkim",
+    "Tamil Nadu",
+    "Telangana",
+    "Tripura",
+    "Uttar Pradesh",
+    "Uttarakhand",
+    "West Bengal",
+    "Andaman and Nicobar Islands",
+    "Chandigarh",
+    "Dadra and Nagar Haveli and Daman and Diu",
+    "Delhi",
+    "Jammu and Kashmir",
+    "Ladakh",
+    "Lakshadweep",
+    "Puducherry",
 ]
 ROHINI_LOOKUP = "https://rohini.iib.gov.in/"
-DIGILOCKER_PROMPT = ("Your registration number is still syncing with the central registry. Please upload your "
-                     "DigiLocker-verified State Council Registration Certificate for instant approval.")
+DIGILOCKER_PROMPT = (
+    "Your registration number is still syncing with the central registry. Please upload your "
+    "DigiLocker-verified State Council Registration Certificate for instant approval."
+)
 DOC_KINDS = {"gov_id", "photo", "digilocker_cert", "state_cert", "degree_cert", "facility_cert", "letterhead"}
 TYPES = {"application/pdf": ".pdf", "image/jpeg": ".jpg", "image/png": ".png"}
 LINK_TTL = timedelta(days=7)
@@ -66,33 +115,55 @@ def _dir() -> Path:
     return d
 
 
-async def save_upload(db: AsyncSession, doctor_id: int, kind: str, f: UploadFile, workplace_id: int | None = None) -> DoctorDocument:
+async def save_upload(
+    db: AsyncSession, doctor_id: int, kind: str, f: UploadFile, workplace_id: int | None = None
+) -> DoctorDocument:
     if kind not in DOC_KINDS:
         raise HTTPException(422, "Unknown document type")
     ext = TYPES.get(f.content_type or "")
     if not ext or (kind == "photo" and ext == ".pdf"):
-        raise HTTPException(422, "Upload a JPG or PNG photo" if kind == "photo" else "Upload a PDF, JPG or PNG file")
+        raise HTTPException(
+            422, "Upload a JPG or PNG photo" if kind == "photo" else "Upload a PDF, JPG or PNG file"
+        )
     data = await f.read(settings.max_upload_mb * 1024 * 1024 + 1)
     if len(data) > settings.max_upload_mb * 1024 * 1024:
         raise HTTPException(422, f"Files must be under {settings.max_upload_mb} MB")
     head = data[:8]
     if not (head.startswith(b"%PDF") or head.startswith(b"\xff\xd8") or head.startswith(b"\x89PNG")):
         raise HTTPException(422, "That file doesn't look like a PDF, JPG or PNG")
+    # Opaque key: never derived from the uploaded filename, so a hostile name cannot
+    # escape the prefix or overwrite another doctor's document.
     key = uuid.uuid4().hex + ext
-    (_dir() / key).write_bytes(data)
+    # Tasks P0-12 and P0-13: object storage when configured, and never blocking I/O on
+    # the event loop either way.
+    await storage.put(key, data, f.content_type or "application/octet-stream")
     # One current file per kind (per facility for facility documents)
-    for old in await db.scalars(select(DoctorDocument).where(
-            DoctorDocument.doctor_id == doctor_id, DoctorDocument.kind == kind, DoctorDocument.workplace_id == workplace_id)):
+    for old in await db.scalars(
+        select(DoctorDocument).where(
+            DoctorDocument.doctor_id == doctor_id,
+            DoctorDocument.kind == kind,
+            DoctorDocument.workplace_id == workplace_id,
+        )
+    ):
         await db.delete(old)
-    doc = DoctorDocument(doctor_id=doctor_id, workplace_id=workplace_id, kind=kind, filename=(f.filename or key)[:200],
-                         content_type=f.content_type, size=len(data), storage_key=key)
+    doc = DoctorDocument(
+        doctor_id=doctor_id,
+        workplace_id=workplace_id,
+        kind=kind,
+        filename=(f.filename or key)[:200],
+        content_type=f.content_type,
+        size=len(data),
+        storage_key=key,
+    )
     db.add(doc)
     await db.flush()
     return doc
 
 
 def _sig(doc_id: int, exp: int) -> str:
-    return hmac.new(settings.jwt_secret.encode(), f"file:{doc_id}:{exp}".encode(), hashlib.sha256).hexdigest()[:32]
+    return hmac.new(
+        settings.jwt_secret.encode(), f"file:{doc_id}:{exp}".encode(), hashlib.sha256
+    ).hexdigest()[:32]
 
 
 def signed_url(doc: DoctorDocument, minutes: int = 15) -> str:
@@ -105,12 +176,19 @@ def check_signature(doc_id: int, exp: int, sig: str) -> bool:
 
 
 def file_path(doc: DoctorDocument) -> Path:
+    """Local backend only. Prefer storage.get()/storage.direct_url()."""
     return _dir() / doc.storage_key
 
 
 def doc_out(d: DoctorDocument, with_url: bool = True) -> dict:
-    return {"id": d.id, "kind": d.kind, "filename": d.filename, "content_type": d.content_type,
-            "uploaded_at": d.uploaded_at.isoformat(), "url": signed_url(d) if with_url else None}
+    return {
+        "id": d.id,
+        "kind": d.kind,
+        "filename": d.filename,
+        "content_type": d.content_type,
+        "uploaded_at": d.uploaded_at.isoformat(),
+        "url": signed_url(d) if with_url else None,
+    }
 
 
 # ---------------------------------------------------------------- gate III link
@@ -125,7 +203,9 @@ async def send_confirmation(db: AsyncSession, w: Workplace, doctor: Doctor, doct
     if w.confirm_status == "approved":
         return
     if w.confirm_sends >= MAX_SENDS:
-        raise HTTPException(429, f"The link has been sent {MAX_SENDS} times. Ask the admin team to confirm by phone.")
+        raise HTTPException(
+            429, f"The link has been sent {MAX_SENDS} times. Ask the admin team to confirm by phone."
+        )
     token = secrets.token_urlsafe(24)
     now = now_local()
     w.confirm_token_hash = _hash(token)
@@ -136,9 +216,14 @@ async def send_confirmation(db: AsyncSession, w: Workplace, doctor: Doctor, doct
     w.confirm_status = "sent"
     link = f"/confirm/{token}"
     w.dev_link = link if settings.otp_dev_echo else None
-    from app.services.notify import log  # message text, for when the SMS/WhatsApp provider is added
-    log.info("workplace confirmation to %s / %s: Dr. %s (Reg. No. %s) has listed %s as their workplace. %s",
-             w.reception_phone, w.reception_email, doctor_name, doctor.registration_no, w.clinic.name if w.clinic else "", link)
+    # Task P0-27: this used to log the doctor's name and registration number together
+    # with the facility's reception phone and email. Only the ids are logged now; the
+    # message itself is assembled by the SMS/WhatsApp sender when task P3-04 lands.
+    from app.services.notify import log
+
+    log.info(
+        "workplace confirmation queued: workplace=%s doctor=%s send=%s", w.id, doctor.id, w.confirm_sends
+    )
 
 
 async def workplace_by_token(db: AsyncSession, token: str) -> Workplace | None:
@@ -157,10 +242,19 @@ async def refresh_badge(db: AsyncSession, d: Doctor) -> None:
     wps = list(await db.scalars(select(Workplace).where(Workplace.doctor_id == d.id)))
     for w in wps:
         p = await db.get(Practice, w.practice_id)
+        if p is None:
+            # A workplace must always point at a live practice; if it does not, the
+            # badge cannot be recomputed and silently skipping would leave the doctor
+            # invisible with no explanation.
+            raise RuntimeError(f"workplace {w.id} references missing practice {w.practice_id}")
         p.is_active = d.profile_status == "verified" and facility_ok(w)
         if p.is_active:
             from app.models import Clinic
-            (await db.get(Clinic, w.clinic_id)).is_active = True
+
+            clinic = await db.get(Clinic, w.clinic_id)
+            if clinic is None:
+                raise RuntimeError(f"workplace {w.id} references missing clinic {w.clinic_id}")
+            clinic.is_active = True
     if d.profile_status == "suspended":
         d.verification_status = VerificationStatus.suspended
     elif d.profile_status == "rejected":

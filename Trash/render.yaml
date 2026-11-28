@@ -1,0 +1,115 @@
+# Render Blueprint: the FastAPI backend + a PostgreSQL database.
+# Render dashboard -> New -> Blueprint -> pick this repo. See DEPLOY.md.
+services:
+  - type: web
+    name: nuvalyf-docconnect-api
+    runtime: python
+    rootDir: backend
+    plan: free
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    # Migrate, then serve. The seeder must never run here: app/seed.py calls drop_all(),
+    # so having it in the start command meant every restart could destroy the database
+    # (task P0-01). Schema changes come from Alembic only (tasks P0-10, P0-05).
+    # A failed migration fails the deploy, which is what you want: better to keep
+    # serving the old release than to run new code against an unmigrated schema.
+    # Create the first administrator by hand after the first deploy (task P0-26):
+    #   Render dashboard -> Shell -> python -m app.create_admin --email you@example.com --name "Your Name"
+    startCommand: alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      # "demo", not "production", because that is what this blueprint is: a public
+      # showcase on a free tier with throwaway data. It is the honest value, and it is
+      # what lets `python -m app.seed` run here while refusing on a real deploy (P0-03).
+      # A real deployment sets ENVIRONMENT=production, which bars the seeder outright.
+      # Either way this counts as a protected environment, so dev-only defaults are
+      # refused at boot (P0-04).
+      - key: ENVIRONMENT
+        value: demo
+      - key: DATABASE_URL
+        fromDatabase:
+          name: nuvalyf-docconnect-db
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: TIMEZONE
+        value: Asia/Kolkata
+      # The browser reaches the API through the Vercel same-origin proxy, so this only
+      # affects direct API clients — but it must not fall back to the localhost default
+      # (task P0-33). Set it to your Vercel URL in the dashboard.
+      - key: CORS_ORIGINS
+        sync: false
+      # Returns the OTP in the API response. On a public URL that is an auth bypass:
+      # anyone could sign in as any phone number (task P0-05).
+      - key: OTP_DEV_ECHO
+        value: "false"
+      # Alembic owns the schema now (task P0-10). create_all() on boot would silently
+      # diverge from the migration history, so it is off (task P0-05).
+      - key: AUTO_CREATE_TABLES
+        value: "false"
+      # Background work runs in the worker service below, never in the API (task P1-13).
+      - key: RUN_BACKGROUND_JOBS
+        value: "false"
+      # Private bucket for doctor verification documents, ap-south-1 (task P0-12).
+      # Local disk is ephemeral here, so the app refuses to boot without this.
+      - key: S3_BUCKET
+        sync: false
+      # DEMO_PASSWORD and DEMO_RESET_ON_START were removed with the seeder (task P0-01).
+      # Both were read only by app/seed.py, and DEMO_RESET_ON_START overrode its
+      # --if-empty guard — one forgotten "true" wiped the database on every restart.
+
+  # Background worker (task P1-13). Outbox delivery and visit reminders used to run
+  # inside the API process, which capped it at one instance: a second one would
+  # double-deliver EMR events and send duplicate reminders. As its own service the API
+  # can be scaled freely, and this can too — the outbox claims rows with SKIP LOCKED
+  # and the reminder sweep takes an advisory lock.
+  - type: worker
+    name: nuvalyf-docconnect-worker
+    runtime: python
+    rootDir: backend
+    plan: free
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    # No migrations here: the web service owns `alembic upgrade head`, so the two
+    # cannot race to apply the same migration on a deploy.
+    startCommand: python -m app.worker
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: ENVIRONMENT
+        value: demo
+      - key: DATABASE_URL
+        fromDatabase:
+          name: nuvalyf-docconnect-db
+          property: connectionString
+      # Must match the web service: the worker signs EMR webhooks and reads sessions.
+      - key: JWT_SECRET
+        fromService:
+          type: web
+          name: nuvalyf-docconnect-api
+          envVarKey: JWT_SECRET
+      - key: TIMEZONE
+        value: Asia/Kolkata
+      - key: AUTO_CREATE_TABLES
+        value: "false"
+      - key: RUN_BACKGROUND_JOBS
+        value: "false"
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: OTP_DEV_ECHO
+        value: "false"
+      - key: CORS_ORIGINS
+        sync: false
+      - key: S3_BUCKET
+        sync: false
+
+databases:
+  - name: nuvalyf-docconnect-db
+    plan: free
+    region: singapore
+    databaseName: docconnect
+    user: docconnect

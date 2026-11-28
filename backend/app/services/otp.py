@@ -47,17 +47,21 @@ def mask(phone: str) -> str:
 async def user_by_phone(db: AsyncSession, phone: str) -> User | None:
     last10 = phone[-10:]
     return await db.scalar(
-        select(User).where(or_(User.phone == phone, User.phone == last10, User.phone == "91" + last10)).order_by(User.id)
+        select(User)
+        .where(or_(User.phone == phone, User.phone == last10, User.phone == "91" + last10))
+        .order_by(User.id)
     )
 
 
 async def send_code(db: AsyncSession, phone: str, purpose: str) -> dict:
     now = now_local()
-    recent = list(await db.scalars(
-        select(OtpChallenge)
-        .where(OtpChallenge.phone == phone, OtpChallenge.created_at > now - timedelta(hours=1))
-        .order_by(OtpChallenge.created_at.desc())
-    ))
+    recent = list(
+        await db.scalars(
+            select(OtpChallenge)
+            .where(OtpChallenge.phone == phone, OtpChallenge.created_at > now - timedelta(hours=1))
+            .order_by(OtpChallenge.created_at.desc())
+        )
+    )
     if recent and recent[0].created_at > now - OTP_RESEND_AFTER:
         wait = int((recent[0].created_at + OTP_RESEND_AFTER - now).total_seconds()) + 1
         raise HTTPException(429, f"Please wait {wait} seconds before asking for a new code")
@@ -67,8 +71,11 @@ async def send_code(db: AsyncSession, phone: str, purpose: str) -> dict:
     code = f"{secrets.randbelow(10**6):06d}"
     db.add(OtpChallenge(phone=phone, purpose=purpose, code_hash=_hash(phone, code), expires_at=now + OTP_TTL))
     await db.commit()
-    out = {"sent_to": mask(phone), "resend_in": int(OTP_RESEND_AFTER.total_seconds()),
-           "expires_in": int(OTP_TTL.total_seconds())}
+    out = {
+        "sent_to": mask(phone),
+        "resend_in": int(OTP_RESEND_AFTER.total_seconds()),
+        "expires_in": int(OTP_TTL.total_seconds()),
+    }
     if settings.otp_dev_echo:
         out["dev_code"] = code
     return out
@@ -90,6 +97,11 @@ async def check_code(db: AsyncSession, phone: str, code: str, consume: bool = Tr
         ch.attempts += 1
         await db.commit()
         left = OTP_MAX_ATTEMPTS - ch.attempts
-        raise HTTPException(401, f"Wrong code. {left} {'try' if left == 1 else 'tries'} left." if left else "Wrong code. Ask for a new one.")
+        raise HTTPException(
+            401,
+            f"Wrong code. {left} {'try' if left == 1 else 'tries'} left."
+            if left
+            else "Wrong code. Ask for a new one.",
+        )
     if consume:
         ch.consumed_at = now

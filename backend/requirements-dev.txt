@@ -1,0 +1,6 @@
+# Development and CI tooling (tasks P1-06, P1-07, P1-23). Kept separate from
+# requirements.txt so the production image does not carry linters.
+-r requirements.txt
+ruff>=0.14,<0.15
+mypy>=1.14,<2
+pip-audit>=2.7,<3

@@ -1,0 +1,82 @@
+# Pre-commit hooks (task P1-12).
+#
+#   pip install pre-commit && pre-commit install
+#
+# These are the same gates CI runs, so a push does not fail for something a commit
+# could have caught. Only the fast ones: tests and the Next build stay in CI, because a
+# three-minute commit hook gets bypassed and then stops being a gate at all.
+
+default_language_version:
+  python: python3.11
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+        # The GitHub Actions workflow and the compose files are the ones worth checking.
+      - id: check-toml
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        # The repo already carried a duplicated 4 MB PDF (task P0-07); this stops the
+        # next one. Screenshots and the user manual are under this.
+        args: ["--maxkb=5120"]
+      - id: fix-byte-order-marker
+        # requirements.txt, pytest.ini and a test file all shipped with a BOM, which
+        # broke tooling in confusing ways (task P1-03).
+      - id: detect-private-key
+      - id: check-case-conflict
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.14.0
+    hooks:
+      - id: ruff
+        name: ruff (lint)
+        args: ["--fix", "--exit-non-zero-on-fix"]
+        files: ^backend/
+      - id: ruff-format
+        name: ruff (format)
+        files: ^backend/
+
+  - repo: local
+    hooks:
+      # mypy runs from the repo so it picks up backend/pyproject.toml, and against the
+      # whole package rather than just the changed files: a type error is usually in a
+      # caller of the file you edited.
+      - id: mypy
+        name: mypy (backend)
+        entry: bash -c 'cd backend && python -m mypy app'
+        language: system
+        types: [python]
+        files: ^backend/app/
+        pass_filenames: false
+
+      - id: eslint
+        name: eslint (frontend)
+        entry: bash -c 'cd frontend && npx eslint .'
+        language: system
+        files: ^frontend/src/
+        types_or: [ts, tsx, javascript, jsx]
+        pass_filenames: false
+
+      # The seeder calls drop_all(). It must never be reachable from a start command
+      # again (task P0-01). Parses the YAML rather than grepping, so the legitimate
+      # profile-gated compose service is not a false positive.
+      - id: no-seeder-in-start-command
+        name: no seeder in a start command
+        entry: python scripts/check_no_seeder_in_startup.py
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      # Docs link to each other, and a moved file leaves a link that looks fine in a
+      # diff and 404s for whoever follows it.
+      - id: doc-links
+        name: markdown links resolve
+        entry: python scripts/check_doc_links.py
+        language: system
+        files: \.md$
+        pass_filenames: false

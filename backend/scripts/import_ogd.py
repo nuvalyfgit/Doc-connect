@@ -29,14 +29,23 @@ async def main(path: str) -> None:
     async with SessionLocal() as db:
         await db.execute(delete(OgdHospital))
         n = 0
-        with open(path, encoding="utf-8-sig", errors="replace") as f:
+
+        with open(path, encoding="utf-8-sig", errors="replace") as f:  # noqa: ASYNC230
             for row in csv.DictReader(f):
                 name = pick(row, "hospital_name", "name")
                 if not name:
                     continue
                 pin = "".join(c for c in pick(row, "pincode", "pin") if c.isdigit())[:6] or None
-                db.add(OgdHospital(name=name[:200], state=pick(row, "state")[:60], district=pick(row, "district")[:80],
-                                   pincode=pin, address=pick(row, "address")[:300], phone=pick(row, "telephone", "phone", "mobile")[:40] or None))
+                db.add(
+                    OgdHospital(
+                        name=name[:200],
+                        state=pick(row, "state")[:60],
+                        district=pick(row, "district")[:80],
+                        pincode=pin,
+                        address=pick(row, "address")[:300],
+                        phone=pick(row, "telephone", "phone", "mobile")[:40] or None,
+                    )
+                )
                 n += 1
         await db.commit()
     print(f"Imported {n} hospitals")
