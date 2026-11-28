@@ -226,8 +226,10 @@ jobs:
 
           echo "::error::The site did not become ready within 10 minutes."
           echo "Last response:"; cat /tmp/ready.json || true
-          echo "Check the deployment logs in Dokploy. A failed migration fails the"
-          echo "deploy and leaves the previous release serving, which is intended."
+          echo "Check the deployment logs in Dokploy. If the backend is restarting on an"
+          echo "alembic error, the API is DOWN: Dokploy stops the old container before"
+          echo "starting the new one. Fix the migration, or redeploy the previous commit"
+          echo "(the failed migration rolled back, so the schema is still on the old revision)."
           exit 1
 
       - name: Smoke-test the public paths

@@ -53,15 +53,32 @@ WORKDIR /app
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1
 
+# Created before the COPYs below so `.next` can be chowned to it as it lands.
+RUN addgroup -g 10001 app && adduser -D -u 10001 -G app app
+
 COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/.next ./.next
 COPY --from=builder /app/public ./public
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/next.config.ts ./next.config.ts
 
+# `.next` is the one directory the server WRITES to, so it is the one that has to be
+# owned by the user we drop to. `next start` fills .next/cache at runtime: optimised
+# images under cache/images, and `fetch()` results for revalidating pages under
+# cache/fetch-cache. Copied as root, every one of those writes failed with
+#
+#   EACCES: permission denied, mkdir '/app/.next/cache/images'
+#
+# surfacing as an unhandledRejection from the image optimiser, so every <Image> was
+# re-optimised on each request and no page cached its data. Everything else above stays
+# root-owned and read-only, which is what we want.
+COPY --from=builder --chown=app:app /app/.next ./.next
+
+# Pre-created so the running container never has to mkdir in a directory it may not own
+# if a future base image or Dokploy volume mount changes ownership underneath it.
+RUN mkdir -p .next/cache/images .next/cache/fetch-cache && chown -R app:app .next
+
 # API_URL is also set at runtime (lib/server-api.ts reads it per request), but the
 # /api/* rewrite comes from the build-time value baked into the routes manifest above.
-RUN addgroup -g 10001 app && adduser -D -u 10001 -G app app
 USER app
 
 EXPOSE 3000

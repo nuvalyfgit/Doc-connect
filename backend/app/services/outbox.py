@@ -9,6 +9,7 @@ Today the only receiver is the NuvaLyf EMR webhook (patient and visit events).
 WhatsApp / SMS delivery will be another handler here.
 """
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -36,6 +37,15 @@ BACKOFF = [
     timedelta(hours=6),
 ]
 INTERVAL_SECONDS = 30
+
+# Hard ceiling on one delivery. Each event is claimed and settled in a transaction of
+# its own (see deliver_due), and that transaction sits idle in PostgreSQL while the POST
+# is in flight. The engine has PostgreSQL kill any transaction idle for longer than
+# idle_in_transaction_session_timeout -- four times the statement timeout, 60s by
+# default (db.py) -- so one request must always finish well inside that. httpx's own
+# timeout is per phase (connect, write, read, pool), which does not bound a request on
+# its own; this does.
+DELIVERY_TIMEOUT_SECONDS = 20
 
 
 async def emit(
@@ -72,15 +82,18 @@ async def _deliver_emr(db: AsyncSession, e: OutboxEvent) -> tuple[str, str | Non
     )
     sig = hmac.new(settings.emr_webhook_secret.encode(), body.encode(), hashlib.sha256).hexdigest()
     async with httpx.AsyncClient(timeout=10) as c:
-        r = await c.post(
-            settings.emr_webhook_url,
-            content=body,
-            headers={
-                "Content-Type": "application/json",
-                "X-DocConnect-Event": e.event_type,
-                "Idempotency-Key": e.idempotency_key,
-                "X-DocConnect-Signature": f"sha256={sig}",
-            },
+        r = await asyncio.wait_for(
+            c.post(
+                settings.emr_webhook_url,
+                content=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-DocConnect-Event": e.event_type,
+                    "Idempotency-Key": e.idempotency_key,
+                    "X-DocConnect-Signature": f"sha256={sig}",
+                },
+            ),
+            DELIVERY_TIMEOUT_SECONDS,
         )
     if r.status_code >= 300:
         raise RuntimeError(f"EMR answered {r.status_code}")
@@ -114,21 +127,48 @@ async def claim_due(db: AsyncSession, limit: int = 50) -> list[OutboxEvent]:
 
 
 async def deliver_due(db: AsyncSession, limit: int = 50) -> int:
-    events = await claim_due(db, limit)
-    for e in events:
+    """Deliver up to `limit` due events, one event per transaction. Returns how many
+    were attempted.
+
+    One per transaction, not one batch per transaction. Claiming a batch of 50 and
+    committing once at the end held a single transaction open across up to 50 POSTs,
+    with no statement in between for an event that has no user to check consent for --
+    a walk-in without an account, for instance. PostgreSQL terminates a transaction
+    idle for longer than idle_in_transaction_session_timeout (60s by default), so a slow
+    or black-holed receiver got the connection killed mid-batch: the commit failed,
+    every attempts/next_attempt_at/status change in the batch was lost with it, and the
+    same rows were claimed and POSTed again 30s later with their attempt counts still
+    at zero. Backoff and the `dead` cutoff never applied, events the receiver had
+    already accepted were sent again on every tick, and a merely slow receiver meant
+    the backlog never drained at all.
+
+    Now each transaction spans exactly one delivery, bounded by
+    DELIVERY_TIMEOUT_SECONDS. The row lock from claim_due is still held across the POST
+    and the status write, so more than one worker stays safe: SKIP LOCKED steps over
+    the row another worker is delivering.
+    """
+    attempted = 0
+    for _ in range(limit):
+        claimed = await claim_due(db, 1)
+        if not claimed:
+            break
+        e = claimed[0]
         e.attempts += 1
         try:
             e.status, e.last_error = await _deliver_emr(db, e)
             e.sent_at = now_local()
         except Exception as ex:  # receiver down, timeout, bad answer: retry later
-            e.last_error = str(ex)[:300]
+            # A timeout's str() is empty, which would leave nothing to diagnose.
+            e.last_error = (str(ex) or type(ex).__name__)[:300]
             if e.attempts > len(BACKOFF):
                 e.status = "dead"
                 log.error("outbox event %s gave up after %s tries: %s", e.id, e.attempts, e.last_error)
             else:
                 e.next_attempt_at = now_local() + BACKOFF[e.attempts - 1]
-    await db.commit()
-    return len(events)
+        # Settles this event and releases its row lock before the next one is claimed.
+        await db.commit()
+        attempted += 1
+    return attempted
 
 
 async def replay_dead(db: AsyncSession, event_ids: list[int] | None = None) -> int:

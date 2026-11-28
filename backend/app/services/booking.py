@@ -16,12 +16,14 @@ from app.models import (
     Doctor,
     PatientProfile,
     Practice,
+    ScheduleRule,
     WaitlistEntry,
     WaitlistStatus,
 )
 from app.services import features, platform_settings
 from app.services.clock import now_local
 from app.services.notify import notify
+from app.services.slots import day_slots
 
 WALK_IN_TOKEN_START = 101
 
@@ -65,15 +67,32 @@ async def lock_token_allocation(db: AsyncSession, practice_id: int, day: date) -
     )
 
 
-async def next_walk_in_token(db: AsyncSession, practice_id: int, day: date) -> int:
+async def next_walk_in_token(db: AsyncSession, practice: Practice, day: date) -> int:
+    """The next walk-in token for one practice-day, in a range bookings cannot reach.
+
+    Scheduled bookings and walk-ins share one token space -- uq_live_token is unique on
+    (practice_id, visit_date, token_no) whatever the source -- and a scheduled booking's
+    token is its slot's position in the day (slots.py: slot 1 = token 1). Walk-ins
+    used to start at a fixed 101 and count only other walk-ins, which is fine until a
+    day has more than 100 slots: 5-minute slots from 09:00 to 18:00 is 108, and the
+    onboarding form offers 5 minutes. From slot 101 on, the two collided permanently.
+    Whichever arrived first won the token, and the other side failed every retry for
+    the rest of the day -- a 503 at the desk, or a slot that stayed on offer but could
+    never be booked.
+
+    So walk-ins start above the day's last possible slot token as well as above 100,
+    and above any token already issued that day by either source, which also covers a
+    schedule edited after the first walk-ins of the day.
+    """
+    rules = list(await db.scalars(select(ScheduleRule).where(ScheduleRule.practice_id == practice.id)))
+    slot_tokens = len(day_slots(practice, rules, day))
     last = await db.scalar(
         select(func.max(Appointment.token_no)).where(
-            Appointment.practice_id == practice_id,
+            Appointment.practice_id == practice.id,
             Appointment.visit_date == day,
-            Appointment.source == AppointmentSource.walk_in,
         )
     )
-    return (last or WALK_IN_TOKEN_START - 1) + 1
+    return max(WALK_IN_TOKEN_START - 1, slot_tokens, last or 0) + 1
 
 
 async def walk_in_profile(db: AsyncSession, name: str, phone: str | None) -> PatientProfile:
@@ -162,7 +181,7 @@ async def create_walk_in(
             commission=0,
             status=AppointmentStatus.checked_in,
             visit_date=now.date(),
-            token_no=await next_walk_in_token(db, practice.id, now.date()),
+            token_no=await next_walk_in_token(db, practice, now.date()),
             fee=practice.fee,
             reason=reason.strip(),
             checked_in_at=now,

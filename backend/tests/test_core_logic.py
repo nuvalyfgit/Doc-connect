@@ -14,7 +14,7 @@ import itertools
 from datetime import date, datetime, time, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.db import SessionLocal, create_all
 from app.models import (
@@ -821,6 +821,77 @@ class TestOutboxRetry:
         await db.commit()
 
         assert await deliver_due(db) == 0, "a backed-off event must not be retried early"
+
+    @pytest.mark.critical
+    async def test_each_event_is_settled_before_the_next_is_delivered(self, db, monkeypatch):
+        """P1-35. A batch used to be claimed and committed as one transaction around up
+        to 50 POSTs. PostgreSQL kills a transaction left idle for 60s, so a slow receiver
+        lost every attempts/backoff/status write in the batch and the same events were
+        re-sent every tick, for ever.
+
+        Observed from a second connection, which only sees committed rows: by the time
+        the third event is being delivered, the first two must already be settled."""
+        from app.db import SessionLocal
+        from app.models import OutboxEvent
+        from app.services import outbox
+        from app.services.outbox import deliver_due, emit
+
+        settled_when_delivering: list[int] = []
+
+        async def records_what_is_committed(_db, _event):
+            async with SessionLocal() as other:
+                settled_when_delivering.append(
+                    await other.scalar(
+                        select(func.count(OutboxEvent.id)).where(OutboxEvent.status != "pending")
+                    )
+                )
+            return "sent", None
+
+        monkeypatch.setattr(outbox, "_deliver_emr", records_what_is_committed)
+        for i in range(3):
+            await emit(db, "appointment.booked", i, {"appointment_id": i})
+        await db.commit()
+
+        assert await deliver_due(db) == 3
+        assert settled_when_delivering == [0, 1, 2], (
+            "events must be committed one at a time, not held in one batch transaction: "
+            f"saw {settled_when_delivering}"
+        )
+
+    async def test_a_hanging_receiver_is_cut_off_and_backed_off(self, db, monkeypatch):
+        """P1-35. httpx's timeout is per phase, so it does not bound a request; the hard
+        ceiling does. The attempt must be recorded and backed off, with a readable
+        error rather than the empty str() of a TimeoutError."""
+        import asyncio
+
+        from app.models import OutboxEvent
+        from app.services import outbox
+        from app.services.outbox import deliver_due, emit
+
+        class HangingClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return False
+
+            async def post(self, *_a, **_kw):
+                await asyncio.sleep(5)
+
+        monkeypatch.setattr(outbox.settings, "emr_webhook_url", "https://emr.example/hook")
+        monkeypatch.setattr(outbox.settings, "emr_webhook_secret", "s" * 32)
+        monkeypatch.setattr(outbox.httpx, "AsyncClient", lambda **_kw: HangingClient())
+        monkeypatch.setattr(outbox, "DELIVERY_TIMEOUT_SECONDS", 0.05)
+
+        await emit(db, "appointment.completed", 9, {"appointment_id": 9})
+        await db.commit()
+        assert await deliver_due(db) == 1
+
+        event = await db.scalar(select(OutboxEvent))
+        assert event.attempts == 1
+        assert event.status == "pending", "a timeout is transient and must be retried"
+        assert event.last_error == "TimeoutError"
+        assert event.next_attempt_at > event.created_at, "it must be backed off, not retried at once"
 
 
 # ---------------------------------------------------------------- EMR contract

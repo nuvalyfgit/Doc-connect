@@ -12,7 +12,7 @@ from app.config import get_settings
 from app.db import create_all
 from app.observability import configure_logging, init_sentry, new_request_id, request_id
 from app.routers import admin, auth, doctor, onboarding, patient, public
-from app.startup_checks import UnsafeConfiguration, check_production_config
+from app.startup_checks import check_production_config
 
 settings = get_settings()
 
@@ -29,9 +29,9 @@ check_production_config(settings)
 _DOCS_PATHS = ("/docs", "/redoc", "/openapi.json")
 
 
-async def _refuse_leftover_bootstrap_password() -> None:
-    """Refuse to serve a protected environment that still carries the first
-    administrator's password.
+async def _warn_about_leftover_bootstrap_password() -> None:
+    """Complain, at error level, on every start of a protected environment that still
+    carries the first administrator's password.
 
     `DOCCONNECT_ADMIN_PASSWORD` exists so the bootstrap can be configured in `.env` like
     everything else. It has exactly one use, and after it the account lives in the
@@ -40,12 +40,19 @@ async def _refuse_leftover_bootstrap_password() -> None:
     sitting in the process environment and in the deployment platform's UI, where it is
     readable by anyone with access to either.
 
-    The check needs the database, which is why it is here rather than in
-    `startup_checks`: it only fires once an administrator actually exists. A first
-    deploy therefore boots normally, and the failure arrives on the next one, naming the
-    variable to remove. Nothing goes down in the meantime -- a container that fails to
-    become healthy means the deploy fails and the previous release keeps serving, the
-    same as a failed migration.
+    This used to *refuse to start* in that state, on the belief that a container which
+    fails to start fails the deploy while the previous release keeps serving. That is
+    not how this deploys. Dokploy runs `docker compose up -d`, which stops the old
+    container before starting the new one, and a host reboot, a Docker restart or an
+    out-of-memory kill restarts the only container there is. So a forgotten variable
+    was a time bomb: the first deploy booted, and the next restart of any kind -- days
+    later, at 3am -- crash-looped the API and took bookings and sign-in down with it.
+    Taking the platform offline is a worse outcome than the risk being guarded against.
+
+    So it is an error log on every start instead, which reaches Sentry when that is
+    configured, plus the same line in the logs Dokploy shows. Loud and repeated, never
+    fatal. The check needs the database, which is why it is here rather than in
+    `startup_checks`.
     """
     if not settings.is_protected or not settings.admin_bootstrap_password:
         return
@@ -65,16 +72,15 @@ async def _refuse_leftover_bootstrap_password() -> None:
         return
 
     if existing:
-        raise UnsafeConfiguration(
+        log.error(
             "DOCCONNECT_ADMIN_PASSWORD is still set, and a platform administrator "
             "already exists. The variable has no remaining purpose -- the account is "
             "stored as a hash -- so all it does now is keep a plaintext password for "
             "your most privileged account in the environment and in your deployment "
-            "platform's UI.\n"
-            "Remove DOCCONNECT_ADMIN_PASSWORD (and DOCCONNECT_ADMIN_EMAIL / "
+            "platform's UI. Remove DOCCONNECT_ADMIN_PASSWORD (and DOCCONNECT_ADMIN_EMAIL / "
             "DOCCONNECT_ADMIN_NAME) and redeploy. To add another administrator later, "
-            "set them again for that one deploy, or pass them inline:\n"
-            "  DOCCONNECT_ADMIN_PASSWORD='...' python -m app.create_admin --email ..."
+            "set them again for that one deploy, or pass the password inline: "
+            "DOCCONNECT_ADMIN_PASSWORD='...' python -m app.create_admin --email ..."
         )
 
 
@@ -97,7 +103,7 @@ async def lifespan(_: FastAPI):
         await create_all()
 
     # After the schema exists, so the check can actually query it.
-    await _refuse_leftover_bootstrap_password()
+    await _warn_about_leftover_bootstrap_password()
 
     tasks: list[asyncio.Task] = []
     if settings.run_background_jobs:

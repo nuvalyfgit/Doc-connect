@@ -33,7 +33,8 @@ down_revision: Union[str, None] = "fca3a9f0a4a7"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
-disable_ddl_transaction = True
+# CONCURRENTLY needs AUTOCOMMIT; see the composite-index migration (fd98e50d300c) for
+# why that is `autocommit_block()` and not a raw COMMIT.
 
 # (index name, table, indexed expression)
 INDEXES: tuple[tuple[str, str, str], ...] = (
@@ -76,21 +77,18 @@ def upgrade() -> None:
                 f"this migration. Underlying error: {e}"
             ) from e
 
-    # CONCURRENTLY cannot run inside a transaction, and disable_ddl_transaction is not
-    # honoured through this project's async env.py. See the composite-index migration.
-    op.execute("COMMIT")
-
-    for name, table, expression in INDEXES:
-        op.execute(
-            f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} "
-            f"ON {table} USING gin ({expression})"
-        )
+    with op.get_context().autocommit_block():
+        for name, table, expression in INDEXES:
+            op.execute(
+                f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} "
+                f"ON {table} USING gin ({expression})"
+            )
 
 
 def downgrade() -> None:
     bind = op.get_bind()
     if bind.dialect.name != "postgresql":
         return
-    op.execute("COMMIT")
-    for name, _table, _expression in reversed(INDEXES):
-        op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
+    with op.get_context().autocommit_block():
+        for name, _table, _expression in reversed(INDEXES):
+            op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")

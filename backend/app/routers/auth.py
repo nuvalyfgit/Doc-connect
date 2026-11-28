@@ -233,8 +233,16 @@ async def my_sessions(portal: Portal, request: Request, db: DB):
 
 
 @router.get("/{portal}/me")
-async def me(portal: Portal, request: Request, db: DB):
-    user = await _user_for(portal)(request, db)
+async def me(portal: Portal, request: Request, response: Response, db: DB):
+    # `_user_for` builds a FastAPI dependency, but the portal is a path parameter here,
+    # so the right one can only be chosen per request -- hence the manual call. That
+    # means its signature is not checked by anything at import time: when the dependency
+    # gained `response` (for the rolling cookie refresh) this call was left at two
+    # arguments and every request to it became a 500. `response` is threaded through so
+    # /me renews the cookie like every other authenticated route, and
+    # test_me_works_on_every_portal covers all three so the next signature change fails
+    # a test rather than a deploy.
+    user = await _user_for(portal)(request, response, db)
     out = user_out(user)
     if portal == "doctor":
         d = await db.scalar(select(Doctor).where(Doctor.user_id == user.id))

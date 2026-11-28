@@ -36,6 +36,7 @@ import contextlib
 import logging
 import signal
 import sys
+from collections.abc import AsyncIterator
 
 from sqlalchemy import text
 
@@ -52,20 +53,55 @@ REMINDER_LOCK_KEY = 0x0D0C_2E31
 _shutdown = asyncio.Event()
 
 
-async def _try_advisory_lock(db, key: int) -> bool:
-    """Session-scoped try-lock. False means another worker holds it; never blocks.
+@contextlib.asynccontextmanager
+async def _advisory_lock(key: int) -> AsyncIterator[bool]:
+    """Hold a session-scoped advisory lock for the body, on a connection of its own.
 
-    pg_try_advisory_lock rather than pg_advisory_lock: a tick that cannot get the lock
-    should be skipped, not queued up behind the holder.
+    Yields True when this process took the lock and False when another worker holds it.
+    Never blocks: `pg_try_advisory_lock` rather than `pg_advisory_lock`, because a tick
+    that cannot get the lock should be skipped, not queued up behind the holder.
+
+    The dedicated connection is the whole point. A PostgreSQL advisory *session* lock
+    belongs to one backend connection, and `Session.commit()` hands the ORM session's
+    connection back to the pool. Taking the lock on the session and releasing it after a
+    sweep that commits therefore ran the unlock on whatever connection the next
+    statement happened to check out, which PostgreSQL answered with
+
+        WARNING:  you don't own a lock of type ExclusiveLock
+
+    The unlock did nothing and the real lock stayed held on the first connection, its
+    count climbing each time a tick landed back on that connection (session locks are
+    re-entrant), until pool_recycle closed it 30 minutes later. Meanwhile any tick -- or
+    any second worker -- that checked out a different connection was refused and
+    skipped the sweep, logged at DEBUG only. Each warning in the production log, every
+    five minutes to match reminders.INTERVAL_SECONDS, was a tick on which the sweep had
+    in fact run; the damage was the leak and the silent skips, not a stopped sweep.
+    Running both statements on one checked-out connection is what makes the pair line up.
+
+    AUTOCOMMIT so the connection never sits idle in a transaction: the engine sets
+    `idle_in_transaction_session_timeout` to four times the statement timeout (60s by
+    default), and a sweep slower than that would otherwise have this connection killed
+    underneath it -- dropping the lock while the body still believed it held it.
     """
-    if db.get_bind().dialect.name != "postgresql":
-        return True  # single-process development
-    return bool(await db.scalar(text("SELECT pg_try_advisory_lock(:k)"), {"k": key}))
+    if engine.dialect.name != "postgresql":
+        yield True  # single-process development; nothing to coordinate with
+        return
 
-
-async def _release_advisory_lock(db, key: int) -> None:
-    if db.get_bind().dialect.name == "postgresql":
-        await db.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": key})
+    async with engine.connect() as conn:
+        await conn.execution_options(isolation_level="AUTOCOMMIT")
+        got = bool(await conn.scalar(text("SELECT pg_try_advisory_lock(:k)"), {"k": key}))
+        try:
+            yield got
+        finally:
+            if got:
+                # A session lock outlives its transaction, and this connection returns
+                # to the pool rather than being closed, so nothing releases it for us.
+                try:
+                    await conn.scalar(text("SELECT pg_advisory_unlock(:k)"), {"k": key})
+                except Exception:
+                    # A connection that died has already dropped the lock server-side.
+                    # Anything else must not mask an exception from the body.
+                    log.warning("could not release advisory lock %s", key, exc_info=True)
 
 
 async def outbox_worker() -> None:
@@ -94,14 +130,11 @@ async def reminder_worker() -> None:
     log.info("reminder worker started (interval %ss)", INTERVAL_SECONDS)
     while not _shutdown.is_set():
         try:
-            async with SessionLocal() as db:
-                if await _try_advisory_lock(db, REMINDER_LOCK_KEY):
-                    try:
-                        n = await send_due_reminders(db)
-                        if n:
-                            log.info("reminders: sent %s", n)
-                    finally:
-                        await _release_advisory_lock(db, REMINDER_LOCK_KEY)
+            async with _advisory_lock(REMINDER_LOCK_KEY) as got, SessionLocal() as db:
+                if got:
+                    n = await send_due_reminders(db)
+                    if n:
+                        log.info("reminders: sent %s", n)
                 else:
                     log.debug("reminder sweep skipped: another worker holds the lock")
         except asyncio.CancelledError:
@@ -118,15 +151,12 @@ async def session_cleanup_worker() -> None:
 
     while not _shutdown.is_set():
         try:
-            async with SessionLocal() as db:
-                if await _try_advisory_lock(db, REMINDER_LOCK_KEY + 1):
-                    try:
-                        removed = await sessions.purge_expired(db)
-                        await db.commit()
-                        if removed:
-                            log.info("purged %s expired session row(s)", removed)
-                    finally:
-                        await _release_advisory_lock(db, REMINDER_LOCK_KEY + 1)
+            async with _advisory_lock(REMINDER_LOCK_KEY + 1) as got, SessionLocal() as db:
+                if got:
+                    removed = await sessions.purge_expired(db)
+                    await db.commit()
+                    if removed:
+                        log.info("purged %s expired session row(s)", removed)
         except asyncio.CancelledError:
             raise
         except Exception:

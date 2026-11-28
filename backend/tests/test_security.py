@@ -14,7 +14,7 @@ from app.main import app
 from app.models import User, UserSession
 from app.seed import DEMO_PASSWORD, seed
 from app.services import mfa, sessions
-from app.startup_checks import UnsafeConfiguration, collect_problems
+from app.startup_checks import collect_problems
 
 pytestmark = pytest.mark.asyncio
 
@@ -398,13 +398,24 @@ class TestLeftoverBootstrapPassword:
     Once the account exists it is stored as a hash, so the plaintext in the environment
     is no longer configuration — it is a spare set of credentials to the most privileged
     account on the platform, readable by anyone with access to the deployment platform's
-    UI. The app refuses to serve a protected environment in that state.
+    UI. The app says so at error level on every start.
+
+    It must never refuse to start over it. A Dokploy compose deploy stops the old
+    container before starting the new one, and a reboot or an OOM kill restarts the
+    only container there is — so refusing turned a forgotten variable into an outage on
+    the next restart of any kind. These tests pin both halves: loud, and never fatal.
     """
 
-    async def _check(self, monkeypatch, *, env: str, password: str, admins: int):
+    MARKER = "DOCCONNECT_ADMIN_PASSWORD is still set"
+
+    async def _check(self, monkeypatch, caplog, *, env: str, password: str, admins: int) -> list[str]:
+        """Runs the check and returns the error-level messages it logged. Returning at
+        all is the "never fatal" half: an exception fails the calling test."""
+        import logging
+
         import app.main as main_module
         from app.config import Settings
-        from app.main import _refuse_leftover_bootstrap_password
+        from app.main import _warn_about_leftover_bootstrap_password
 
         monkeypatch.setattr(
             main_module,
@@ -423,21 +434,83 @@ class TestLeftoverBootstrapPassword:
                 return False
 
         monkeypatch.setattr("app.db.SessionLocal", lambda: _Scalar())
-        await _refuse_leftover_bootstrap_password()
+        caplog.clear()
+        with caplog.at_level(logging.ERROR, logger="docconnect.api"):
+            await _warn_about_leftover_bootstrap_password()
+        return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
 
     @pytest.mark.critical
-    async def test_refuses_when_an_administrator_already_exists(self, monkeypatch):
-        with pytest.raises(UnsafeConfiguration) as e:
-            await self._check(monkeypatch, env="production", password="Str0ng-Passw0rd!2026", admins=1)
-        assert "DOCCONNECT_ADMIN_PASSWORD" in str(e.value)
+    async def test_complains_but_keeps_serving_when_an_administrator_exists(self, monkeypatch, caplog):
+        errors = await self._check(
+            monkeypatch, caplog, env="production", password="Str0ng-Passw0rd!2026", admins=1
+        )
+        assert any(self.MARKER in m for m in errors), errors
+        assert any("Remove DOCCONNECT_ADMIN_PASSWORD" in m for m in errors), "it must say what to do"
 
-    async def test_allows_the_first_deploy_when_no_administrator_exists(self, monkeypatch):
+    async def test_silent_on_the_first_deploy_when_no_administrator_exists(self, monkeypatch, caplog):
         """Otherwise the variable could never be used for the thing it is for."""
-        await self._check(monkeypatch, env="production", password="Str0ng-Passw0rd!2026", admins=0)
+        assert (
+            await self._check(
+                monkeypatch, caplog, env="production", password="Str0ng-Passw0rd!2026", admins=0
+            )
+            == []
+        )
 
-    async def test_allows_a_protected_environment_with_the_password_removed(self, monkeypatch):
-        await self._check(monkeypatch, env="production", password="", admins=3)
+    async def test_silent_once_the_password_is_removed(self, monkeypatch, caplog):
+        assert await self._check(monkeypatch, caplog, env="production", password="", admins=3) == []
 
-    async def test_development_is_left_alone(self, monkeypatch):
+    async def test_development_is_left_alone(self, monkeypatch, caplog):
         """A laptop keeping the password in .env is nobody's problem."""
-        await self._check(monkeypatch, env="development", password="Str0ng-Passw0rd!2026", admins=1)
+        assert (
+            await self._check(
+                monkeypatch, caplog, env="development", password="Str0ng-Passw0rd!2026", admins=1
+            )
+            == []
+        )
+
+
+# ---------------------------------------------------------------- /api/auth/{portal}/me
+
+
+@pytest.mark.critical
+@pytest.mark.parametrize(
+    ("portal", "email"),
+    [
+        ("patient", "patient@docconnect.dev"),
+        ("doctor", "doctor@docconnect.dev"),
+        ("admin", "clinic@docconnect.dev"),
+    ],
+)
+async def test_me_works_on_every_portal(client, portal, email):
+    """`/api/auth/{portal}/me` is the only route that calls an auth dependency by hand.
+
+    The portal is a path parameter, so the dependency can only be picked per request --
+    which also means nothing checks the call's arguments at import time. When the
+    dependency gained a `response` parameter for the rolling cookie refresh, this call
+    site kept passing two arguments and every request to it raised
+
+        TypeError: dependency() missing 1 required positional argument: 'db'
+
+    i.e. a 500. It is what the frontend calls to find out who is signed in
+    (lib/session.ts), on every portal, so all three were broken and a signed-out
+    visitor got a 500 instead of the 401 the client needs to redirect to a login page.
+
+    Parametrised over all three portals because the break was invisible to the existing
+    coverage: `/api/admin/me` is a different route on the admin router, and it passed.
+    """
+    r = await client.get(f"/api/auth/{portal}/me")
+    assert r.status_code == 401, "a signed-out visitor must get 401, never 500"
+
+    await login(client, portal, email)
+    r = await client.get(f"/api/auth/{portal}/me")
+    assert r.status_code == 200, r.text
+    assert r.json()["user"]["email"] == email
+
+
+@pytest.mark.critical
+async def test_me_rejects_a_token_from_another_portal(client):
+    """Signing in as a patient must not satisfy the doctor or admin /me."""
+    await login(client, "patient", "patient@docconnect.dev")
+    for portal in ("doctor", "admin"):
+        r = await client.get(f"/api/auth/{portal}/me")
+        assert r.status_code == 401, f"{portal} /me accepted a patient session: {r.text}"

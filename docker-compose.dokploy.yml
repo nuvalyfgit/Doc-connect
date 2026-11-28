@@ -32,7 +32,14 @@ services:
       # creates pg_trgm itself if it is missing, so this is belt and braces.
       - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-docconnect} -d ${POSTGRES_DB:-docconnect}"]
+      # -h 127.0.0.1 makes this a TCP probe, and that is the point. On first boot the
+      # image runs a temporary server to create the database and run the init scripts,
+      # and it listens on the Unix socket only. A socket probe answers "accepting
+      # connections" from that temporary server -- pg_isready exits 0 even when the
+      # database does not exist yet -- so the service could be marked healthy and the
+      # backend start `alembic upgrade head` over TCP against a server that is about to
+      # shut down for its restart. TCP is only answered by the real server.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-docconnect} -d ${POSTGRES_DB:-docconnect}"]
       interval: 10s
       timeout: 5s
       retries: 12
@@ -66,9 +73,14 @@ services:
     build:
       context: ./backend
       target: prod
-    # Migrate, then serve. A failed migration fails the deploy and the previous
-    # container keeps serving, which is what you want: better stale than new code
-    # against an unmigrated schema.
+    # Migrate, then serve. The `&&` means new code never serves against a schema that
+    # did not migrate. It does NOT mean the old release keeps serving: `docker compose
+    # up -d` (what Dokploy runs) stops the old container before starting this one, so a
+    # failed migration leaves the API down -- restarting and retrying the migration --
+    # until it is fixed or the previous commit is redeployed. Each migration runs in a
+    # transaction, so a failure leaves the schema at the previous revision and that
+    # redeploy works. A failed *build* is different: the old containers are still up
+    # while images build, so that does leave the previous release serving.
     command:
       - sh
       - -c

@@ -234,6 +234,92 @@ async def test_a_cancelled_booking_releases_its_token(client):
         await db.flush()  # must not raise
 
 
+@pytest.mark.critical
+async def test_walk_ins_never_take_a_token_a_scheduled_slot_can_reach(client):
+    """P0-38. Scheduled bookings and walk-ins share uq_live_token, and a booking's token
+    is its slot's position in the day. Walk-ins used to start at a fixed 101 counting
+    only other walk-ins, so on a day with more than 100 slots -- 5-minute slots from
+    09:00 to 18:00 is 108 -- the two collided: the walk-in failed every retry with a
+    503, or the slot stayed on offer but could never be booked.
+
+    This books the exact token the old code would have handed the next walk-in, then
+    registers one at the desk.
+    """
+    from datetime import datetime, time, timedelta
+
+    from sqlalchemy import delete, update
+
+    from app.models import Practice, ScheduleRule
+    from app.services.clock import today_local
+
+    await login(client, "doctor", "doctor@docconnect.dev")
+    pid = (await client.get("/api/doctor/queue")).json()["practice"]["id"]
+    today = today_local()
+    slots_today = (18 - 9) * 60 // 5  # 108
+
+    async with SessionLocal() as db:
+        practice = await db.get(Practice, pid)
+        practice.slot_minutes = 5
+        await db.execute(delete(ScheduleRule).where(ScheduleRule.practice_id == pid))
+        db.add(ScheduleRule(practice_id=pid, weekday=today.weekday(), start_time=time(9), end_time=time(18)))
+        # Free the slot times so the booking below cannot trip uq_live_slot instead.
+        await db.execute(
+            update(Appointment)
+            .where(
+                Appointment.practice_id == pid,
+                Appointment.visit_date == today,
+                Appointment.source == AppointmentSource.online,
+            )
+            .values(status=AppointmentStatus.cancelled)
+        )
+        last_walk_in = await db.scalar(
+            select(func.max(Appointment.token_no)).where(
+                Appointment.practice_id == pid,
+                Appointment.visit_date == today,
+                Appointment.source == AppointmentSource.walk_in,
+            )
+        )
+        old_next = max(last_walk_in or 0, 100) + 1  # what the old code would pick
+        assert old_next <= slots_today, "the scenario needs that token to be a real slot"
+
+        someone = await db.scalar(select(PatientProfile.id).limit(1))
+        start = datetime.combine(today, time(9)) + timedelta(minutes=5 * (old_next - 1))
+        db.add(
+            Appointment(
+                code="DC-SLOT101",
+                practice_id=pid,
+                doctor_id=practice.doctor_id,
+                patient_profile_id=someone,
+                mode=practice.mode,
+                source=AppointmentSource.online,
+                channel=BookingChannel.marketplace,
+                commission=0,
+                status=AppointmentStatus.confirmed,
+                visit_date=today,
+                start_at=start,
+                end_at=start + timedelta(minutes=5),
+                token_no=old_next,
+                fee=practice.fee,
+                reason="booked slot whose token the old walk-in code would reuse",
+            )
+        )
+        await db.commit()
+
+    r = await client.post(
+        "/api/doctor/walk-ins",
+        json={"practice_id": pid, "name": "Late Arrival", "phone": "9876500099"},
+    )
+    assert r.status_code == 201, f"walk-in refused: {r.status_code} {r.text}"
+
+    async with SessionLocal() as db:
+        token = await db.scalar(
+            select(Appointment.token_no)
+            .join(PatientProfile, PatientProfile.id == Appointment.patient_profile_id)
+            .where(Appointment.visit_date == today, PatientProfile.name == "Late Arrival")
+        )
+    assert token > slots_today, f"walk-in got token {token}, inside the {slots_today}-slot range"
+
+
 # ---------------------------------------------------------------- P0-11
 
 

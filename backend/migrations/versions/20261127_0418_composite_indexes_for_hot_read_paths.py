@@ -33,8 +33,15 @@ down_revision: Union[str, None] = "9f3e2c81d47a"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
-# CREATE INDEX CONCURRENTLY cannot run inside a transaction block.
-disable_ddl_transaction = True
+# CREATE INDEX CONCURRENTLY cannot run inside a transaction block, so the statements
+# that need it run in `op.get_context().autocommit_block()`. That commits Alembic's
+# transaction properly, runs the block in AUTOCOMMIT, and begins a fresh transaction
+# afterwards. An earlier version sent a raw `op.execute("COMMIT")` instead, which ended
+# the transaction behind Alembic's back: every later migration in the same run then
+# autocommitted statement by statement, with no rollback if one failed halfway, and
+# PostgreSQL logged "WARNING: there is no transaction in progress" when Alembic later
+# committed a transaction that no longer existed. (`disable_ddl_transaction` is not an
+# Alembic setting at all; nothing ever read it.)
 
 # (index name, table, columns as written in SQL)
 INDEXES: tuple[tuple[str, str, str], ...] = (
@@ -87,26 +94,22 @@ def upgrade() -> None:
             op.create_index(name, table, [c.strip().split()[0] for c in cols.split(",")])
         return
 
-    # End Alembic's transaction: CONCURRENTLY refuses to run inside one, and
-    # disable_ddl_transaction is not honoured through this project's async env.py
-    # (asyncpg opens a transaction on connect). Everything above this point is already
-    # committed, and each CREATE below is independently resumable, so losing
-    # all-or-nothing here costs nothing.
-    op.execute("COMMIT")
-
-    _drop_invalid_leftovers(bind)
-    for name, table, cols in INDEXES:
-        # IF NOT EXISTS so a partially-applied run can be resumed.
-        op.execute(f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON {table} ({cols})")
+    # Each CREATE is independently resumable, so losing all-or-nothing inside this
+    # block costs nothing; migrations after this one still get their own transaction.
+    with op.get_context().autocommit_block():
+        _drop_invalid_leftovers(op.get_bind())
+        for name, table, cols in INDEXES:
+            # IF NOT EXISTS so a partially-applied run can be resumed.
+            op.execute(f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON {table} ({cols})")
 
 
 def downgrade() -> None:
     bind = op.get_bind()
-    if bind.dialect.name == "postgresql":
-        op.execute("COMMIT")
-    for name, _table, _cols in reversed(INDEXES):
-        if bind.dialect.name == "postgresql":
-            # Dropping concurrently too, for the same reason.
-            op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")
-        else:
+    if bind.dialect.name != "postgresql":
+        for name, _table, _cols in reversed(INDEXES):
             op.drop_index(name)
+        return
+    # Dropping concurrently too, for the same reason.
+    with op.get_context().autocommit_block():
+        for name, _table, _cols in reversed(INDEXES):
+            op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {name}")

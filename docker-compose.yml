@@ -39,7 +39,14 @@ services:
       - pgdata:/var/lib/postgresql/data
       - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-docconnect} -d ${POSTGRES_DB:-docconnect}"]
+      # -h 127.0.0.1 makes this a TCP probe, and that is the point. On first boot the
+      # image runs a temporary server to create the database and run the init scripts,
+      # and it listens on the Unix socket only. A socket probe answers "accepting
+      # connections" from that temporary server -- pg_isready exits 0 even when the
+      # database does not exist yet -- so the service could be marked healthy and the
+      # backend start `alembic upgrade head` over TCP against a server that is about to
+      # shut down for its restart. TCP is only answered by the real server.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-docconnect} -d ${POSTGRES_DB:-docconnect}"]
       interval: 5s
       timeout: 5s
       retries: 10
