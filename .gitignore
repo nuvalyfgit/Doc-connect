@@ -4,7 +4,15 @@
 .env
 .env.*
 !.env.example
-docs
+
+# The internal readiness audit, and only that file. It is a 1400-line inventory of every
+# known weakness in a deployed healthcare application -- unenforced controls, missing
+# backups, the lot -- and this repository is public, where that reads as a checklist for
+# somebody else. The rest of docs/ is setup and operational instructions and IS tracked:
+# README.md and .env.example both link into it, so ignoring the whole directory left a
+# clone with seven dead links and no deployment guide.
+docs/ops/production-readiness.md
+
 # python
 .venv/
 venv/

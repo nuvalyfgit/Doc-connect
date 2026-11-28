@@ -165,7 +165,7 @@ docconnect/
 ├── docs/
 │   ├── deploy/                    dokploy.md · local-docker.md
 │   ├── design/                    Practo teardown · system design · tech stack · roadmap
-│   ├── ops/                       runbook.md · production-readiness.md
+│   ├── ops/                       runbook.md
 │   └── screenshots/               + the user manual (PDF)
 ├── docker/postgres/init/          pg_trgm · unaccent · postgis on first boot
 ├── scripts/                       repo guards used by CI and pre-commit
@@ -189,7 +189,7 @@ docconnect/
 - [ ] Phone OTP login
 - [ ] ABHA / ABDM health records, care plans, Indian languages
 
-Full plan: [docs/design/06-feature-roadmap.md](docs/design/06-feature-roadmap.md) · Production readiness: [docs/ops/production-readiness.md](docs/ops/production-readiness.md)
+Full plan: [docs/design/06-feature-roadmap.md](docs/design/06-feature-roadmap.md)
 
 **Deploying:** [Dokploy](docs/deploy/dokploy.md) (one compose file, CD included) · [Docker locally](docs/deploy/local-docker.md) · [Integrations](docs/deploy/integrations.md) · [Runbook](docs/ops/runbook.md)
 
