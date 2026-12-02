@@ -19,6 +19,11 @@ _DB_DIR = pathlib.Path(os.environ.get("TEST_DB_DIR") or pathlib.Path(__file__).p
 _DB = _DB_DIR / "_test.db"
 os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_DB.as_posix()}"
 os.environ["ENVIRONMENT"] = "test"
+# Most tests sign in as the seeded admins, who have not enrolled a second factor, and
+# exercise admin features rather than MFA. With MFA required every one of them would
+# be confined to the enrolment screens. The tests that are about MFA switch it back on
+# (test_security.py::TestMfaEnforcement), and production refuses to start with it off.
+os.environ["ADMIN_MFA_REQUIRED"] = "false"
 
 
 class QueryCounter:

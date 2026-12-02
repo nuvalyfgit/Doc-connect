@@ -47,7 +47,7 @@ env:
   # Major.minor on purpose; a patch pin breaks when GitHub rotates the runner OS.
   # Full reasoning in ci.yml.
   PYTHON_VERSION: "3.11"
-  NODE_VERSION: "20"
+  NODE_VERSION: "22"
 
 jobs:
   gate:
@@ -100,16 +100,52 @@ jobs:
           ENVIRONMENT: test
         run: python -m pytest -m critical -q
 
-      - name: Migrations apply to an empty database and match the models
+      - name: The deploy's database step works, twice, against a real PostgreSQL
         working-directory: backend
         env:
           # A real PostgreSQL, because the migrations use CONCURRENTLY, trigger
           # functions and pg_trgm — none of which SQLite would exercise.
           DATABASE_URL: postgresql+asyncpg://docconnect:docconnect@localhost:5432/docconnect
           ENVIRONMENT: test
+          # alembic.ini lives in backend/db/; the image sets this, the runner does not.
+          ALEMBIC_CONFIG: db/alembic.ini
+          # The bootstrap the container will run. A throwaway password: this database is
+          # destroyed with the job, and it only has to satisfy the staff password rules.
+          DOCCONNECT_ADMIN_EMAIL: gate-check@example.com
+          DOCCONNECT_ADMIN_NAME: Gate Check
+          DOCCONNECT_ADMIN_PASSWORD: Gate-Check-Passw0rd!2026
         run: |
-          alembic upgrade head
+          # Exactly what docker-compose.dokploy.yml runs before uvicorn. Running the
+          # real script, not a copy of its commands, is the point: a change to deploy.sh
+          # that breaks the deploy has to fail here instead of in production.
+          sh db/deploy.sh
           alembic check
+
+          # Running it twice is the half that matters. `--ensure` is chained before
+          # uvicorn with `&&`, so if it ever exited non-zero on a database that already
+          # has an administrator, every deploy after the first would fail to start the
+          # API. This is the check that stops that reaching production.
+          sh db/deploy.sh
+
+          python - <<'EOF'
+          import asyncio, os
+          from sqlalchemy import func, select
+          from app.db import SessionLocal, engine
+          from app.models import Role, User
+
+          async def main():
+              async with SessionLocal() as db:
+                  n = await db.scalar(
+                      select(func.count(User.id)).where(User.role == Role.super_admin)
+                  )
+                  who = await db.scalar(select(User.email).where(User.role == Role.super_admin))
+              assert n == 1, f"expected exactly one super_admin after two runs, found {n}"
+              assert who == os.environ["DOCCONNECT_ADMIN_EMAIL"].lower(), who
+              print(f"bootstrap is idempotent: one super_admin ({who}) after two deploys")
+              await engine.dispose()
+
+          asyncio.run(main())
+          EOF
 
       - uses: actions/setup-node@v4
         with:

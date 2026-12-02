@@ -178,13 +178,45 @@ check S3 versioning covers the same window, or the two will disagree.
 
 | Secret | Effect of rotating | Notes |
 |---|---|---|
-| `JWT_SECRET` | **Signs everyone out** | Sessions are server-side, but tokens are signed with this. Rotate during a quiet hour and tell doctors first |
-| `DATABASE_URL` | Restart required | Change on web **and** worker — they must match |
+| `JWT_SECRET` | **Signs everyone out** | Also voids any open document link (15 min), outstanding sign-in codes (5 min) and unclicked email-verification links — all short-lived. MFA recovery codes are **not** affected: they are salted, not keyed to this (SEC-04). Rotate during a quiet hour and tell doctors first |
+| `POSTGRES_PASSWORD` | **API down if done in the wrong order** | PostgreSQL keeps the password in its data volume, so editing the variable alone locks the backend out. Change it inside the database first — procedure below |
+| `REDIS_PASSWORD` | Rate limits fall back to per-instance counters for a moment | Redis restarts with the new password on redeploy; its data is kept |
+| `DOCCONNECT_ADMIN_PASSWORD` | Nothing | Only used to create the first admin on an empty database. Changing it does **not** change an existing account — use the admin panel |
 | S3 credentials | Uploads/reads fail until updated | Overlap the keys: add new, deploy, remove old |
 | `EMR_WEBHOOK_SECRET` | Receiver rejects events | Coordinate with the EMR team; events retry, so a short mismatch is recoverable |
 | `HMS_*` | Video rooms fail to create | Falls back to test mode, which is worse than an error — verify afterwards |
 
 After any rotation, confirm `/api/ready` and make one real booking.
+
+#### Rotating everything after a leak (SEC-02)
+
+Generate the new values **on your own machine**, and never paste them into a chat, a
+ticket or an email — that is how they leak.
+
+```bash
+openssl rand -hex 32   # JWT_SECRET
+openssl rand -hex 24   # POSTGRES_PASSWORD
+openssl rand -hex 24   # REDIS_PASSWORD
+```
+
+1. **The database password first, inside PostgreSQL.** Dokploy → the `postgres` service →
+   **Terminal**:
+   ```bash
+   psql -U docconnect -d docconnect
+   ```
+   then at the `docconnect=#` prompt type `\password docconnect` and paste the new value
+   twice. `\password` neither echoes it nor keeps it in shell history.
+2. **Straight away**, put all three new values in Dokploy's **Environment** tab (and in
+   your local `.env`, if that is where you keep the master copy).
+3. **Redeploy at once.** Between steps 1 and 3 the running backend still has the old
+   password, so any new database connection it opens fails; keep that gap to a minute.
+   The redeploy restarts Redis on its new password, gives the backend, worker and backup
+   job the new database password, and signs everyone out.
+4. Check: `/api/ready` returns `"database":"ok"` and `"redis":"ok"`, and you can sign in to
+   `/admin`.
+
+Doing step 2 before step 1 is the outage: the new backend cannot connect, and because
+Dokploy has already stopped the old one, the API is down until the database is told.
 
 A rotation is a deploy, because secrets come from the environment. There is no runtime
 reload — deliberately: a secret that can change without a deploy changes without review.

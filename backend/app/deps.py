@@ -88,8 +88,49 @@ def _user_for(portal: Portal):
 
 
 current_patient = _user_for("patient")
-current_admin_user = _user_for("admin")
+_admin_session = _user_for("admin")
 _current_doctor_user = _user_for("doctor")
+
+# The 403 body when an administrator who must use a second factor has not set one up.
+# A dict rather than a string so the frontend can branch on `code` (lib/api.ts reads it)
+# while people still see a sentence, never an identifier.
+MFA_ENROLMENT_REQUIRED = {
+    "code": "mfa_enrolment_required",
+    "message": "Set up your authenticator app to continue.",
+}
+
+
+def require_second_factor(user: User) -> None:
+    """Refuse an administrator who must use MFA and has not enrolled (SEC-01, P0-36).
+
+    Sign-in deliberately lets an unenrolled administrator in, because refusing would
+    lock out the first admin of a deployment that predates MFA. This is the other half
+    of that bargain, and it was missing: until enrolment is finished, the session opens
+    nothing except the screens needed to finish it (see AdminUserEnrolling). Before this
+    existed, `ADMIN_MFA_REQUIRED=true` meant only that the login response said so -- a
+    password alone still read every patient record.
+    """
+    from app.services import mfa
+
+    if mfa.required_for(user) and not mfa.is_enrolled(user):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, MFA_ENROLMENT_REQUIRED)
+
+
+async def current_admin_user(user: Annotated[User, Depends(_admin_session)]) -> User:
+    require_second_factor(user)
+    return user
+
+
+async def optional_user(
+    portal: Portal, request: Request, response: Response, db: AsyncSession
+) -> User | None:
+    """The signed-in user for `portal`, or None -- for routes that accept several kinds
+    of caller and decide per request, such as private file downloads. Never raises
+    for a missing or invalid session; the caller decides what that means."""
+    try:
+        return await _user_for(portal)(request, response, db)
+    except HTTPException:
+        return None
 
 
 async def current_doctor(db: DB, user: Annotated[User, Depends(_current_doctor_user)]) -> Doctor:
@@ -104,5 +145,11 @@ async def current_doctor(db: DB, user: Annotated[User, Depends(_current_doctor_u
 
 
 PatientUser = Annotated[User, Depends(current_patient)]
+# Every admin endpoint: a session, the admin role, AND a second factor where required.
 AdminUser = Annotated[User, Depends(current_admin_user)]
+# Only the handful of endpoints an administrator needs in order to FINISH setting up a
+# second factor: who am I, what is my MFA status, start, confirm. Nothing that reads
+# data, and nothing that changes anyone else's account -- in particular not
+# /mfa/reset, or a password alone could wipe another admin's second factor.
+AdminUserEnrolling = Annotated[User, Depends(_admin_session)]
 CurrentDoctor = Annotated[Doctor, Depends(current_doctor)]

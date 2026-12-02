@@ -2,14 +2,21 @@
 
 import { useQuery } from "@tanstack/react-query";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
-import { Building2, CalendarCheck2, LayoutGrid, LogOut, ScrollText, ShieldCheck, SlidersHorizontal, Users } from "lucide-react";
+import { usePathname, useRouter } from "next/navigation";
+import { useEffect } from "react";
+import { Building2, CalendarCheck2, KeyRound, LayoutGrid, LogOut, ScrollText, ShieldCheck, SlidersHorizontal, Users } from "lucide-react";
 import { cx, Logo, PageLoader } from "@/components/ui";
 import { api } from "@/lib/api";
 import { useLogout, useMe } from "@/lib/session";
 import type { Clinic, User } from "@/lib/types";
 
-export type AdminMe = { user: User; clinic: Clinic | null; is_super: boolean };
+export type AdminMe = {
+  user: User;
+  clinic: Clinic | null;
+  is_super: boolean;
+  /** Whether this admin must use a second factor, and whether they have set one up. */
+  mfa?: { required: boolean; enrolled: boolean };
+};
 export const useAdmin = () => useQuery({ queryKey: ["admin-me"], queryFn: () => api<AdminMe>("/api/admin/me") });
 
 const NAV = [
@@ -24,13 +31,24 @@ const NAV = [
 // Platform-wide, so a clinic admin gets a 403 from the API. Hidden rather than shown
 // and then refused.
 const SUPER_NAV = [{ href: "/admin/settings", label: "Settings", icon: SlidersHorizontal }];
+// Everyone's own second factor and recovery codes.
+const SECURITY_PATH = "/admin/security";
+const SECURITY_NAV = [{ href: SECURITY_PATH, label: "Security", icon: KeyRound }];
 
 export function AdminShell({ children }: { children: React.ReactNode }) {
   const path = usePathname();
+  const router = useRouter();
   const { data: me } = useMe("admin", { required: true });
   const { data: admin } = useAdmin();
   const logout = useLogout("admin");
-  const nav = admin?.is_super ? [...NAV, ...SUPER_NAV] : NAV;
+  // An admin who must use a second factor and has not set one up can reach nothing
+  // but the setup screen: the API refuses everything else (SEC-01). Sending them there
+  // up front beats rendering a page whose every request comes back 403.
+  const mustEnrol = Boolean(admin?.mfa?.required && !admin.mfa.enrolled);
+  useEffect(() => {
+    if (mustEnrol && path !== SECURITY_PATH) router.replace(SECURITY_PATH);
+  }, [mustEnrol, path, router]);
+  const nav = mustEnrol ? [] : [...NAV, ...(admin?.is_super ? SUPER_NAV : []), ...SECURITY_NAV];
 
   return (
     <div className="min-h-dvh" data-panel={admin?.is_super ? "platform" : undefined}>
@@ -62,7 +80,7 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
           ))}
         </nav>
       </header>
-      <main className="mx-auto max-w-[1400px] px-4 py-8 sm:px-6">{me && admin ? children : <PageLoader />}</main>
+      <main className="mx-auto max-w-[1400px] px-4 py-8 sm:px-6">{me && admin && (!mustEnrol || path === SECURITY_PATH) ? children : <PageLoader />}</main>
     </div>
   );
 }

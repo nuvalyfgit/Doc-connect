@@ -5,7 +5,7 @@
 target-version = "py311"
 line-length = 110          # the codebase already reads comfortably at this width
 src = ["."]
-exclude = ["migrations/versions", ".venv", "uploads"]
+exclude = ["db/migrations/versions", ".venv", "uploads"]  # paths: see db/README.md
 
 [tool.ruff.lint]
 select = [
@@ -38,7 +38,7 @@ ignore = [
 # The seeder deliberately uses a seeded RNG for reproducible demo data.
 "app/seed.py" = ["S311"]
 # Migrations are generated, and execute literal SQL by design.
-"migrations/*" = ["S608", "E402", "F401"]
+"db/migrations/*" = ["S608", "E402", "F401"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["app"]
@@ -55,7 +55,7 @@ warn_unused_ignores = true
 no_implicit_optional = true
 check_untyped_defs = true
 ignore_missing_imports = true
-exclude = ['migrations/versions/.*', '\.venv']
+exclude = ['db/migrations/versions/.*', '\.venv']
 
 [[tool.mypy.overrides]]
 # The demo-data generator builds hundreds of ORM rows with positional construction and

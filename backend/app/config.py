@@ -1,4 +1,5 @@
 from functools import lru_cache
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from pydantic import Field, field_validator
@@ -240,9 +241,23 @@ class Settings(BaseSettings):
 
     @property
     def allowed_host_list(self) -> list[str]:
-        """The public allow-list plus the internal names. Empty when nothing is
-        configured, which the app reads as "no Host filtering"."""
+        """The public allow-list plus the internal names.
+
+        Empty -- read as "no Host filtering" -- only in development and tests. In a
+        protected environment an unset ALLOWED_HOSTS used to mean the same thing, and it
+        was unset in production (SEC-07). It now falls back to the host of each CORS
+        origin, which in production is PUBLIC_URL: the one hostname the site is served
+        on, and a value the compose file already refuses to start without.
+
+        That cannot lock out real traffic. Only the frontend has a public domain; it
+        reaches this service as `backend` and the healthcheck as `localhost`, and both
+        are in internal_hosts below. The public name is there for completeness. What it
+        stops is anything else on the network presenting a forged Host -- harmless
+        today, and the classic password-reset-link poisoning the day email arrives.
+        """
         public = [h.strip() for h in self.allowed_hosts.split(",") if h.strip()]
+        if not public and self.is_protected:
+            public = [h for h in (urlsplit(o).hostname for o in self.cors_origin_list) if h]
         if not public:
             return []
         internal = [h.strip() for h in self.internal_hosts.split(",") if h.strip()]

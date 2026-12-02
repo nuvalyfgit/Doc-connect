@@ -37,7 +37,7 @@ services:
       - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+      - ./backend/db/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       # -h 127.0.0.1 makes this a TCP probe, and that is the point. On first boot the
       # image runs a temporary server to create the database and run the init scripts,
@@ -88,6 +88,12 @@ services:
       # so a broken migration is caught on a laptop instead of in a deploy (P0-05, P0-10).
       AUTO_CREATE_TABLES: "false"
       OTP_DEV_ECHO: "true"         # dev only; returns the OTP in the response (task P0-05)
+      # Dev only: the demo admins (admin@ / clinic@docconnect.dev) work with a password
+      # alone, so the dashboard opens on a laptop without an authenticator app.
+      # Production has no such line: there MFA is required, and the backend refuses to
+      # start if this is switched off (startup_checks). An admin who HAS enrolled is
+      # always asked for a code, here as everywhere (routers/auth.py).
+      ADMIN_MFA_REQUIRED: "false"
       REMINDERS_ENABLED: "${REMINDERS_ENABLED:-true}"
       # Background work runs in the `worker` service, as it does in production
       # (task P1-13). The API stays request/response only.
@@ -114,8 +120,10 @@ services:
       EMR_WEBHOOK_SECRET: "${EMR_WEBHOOK_SECRET:-}"
       # Shared rate-limit counters (tasks P0-08, P0-29).
       REDIS_URL: "redis://:${REDIS_PASSWORD:-devredis}@redis:6379/0"
+    # The same db/deploy.sh production runs, so the two cannot drift: migrations, then
+    # an administrator if the database has none. See backend/db/README.md.
     command: >-
-      sh -c "alembic upgrade head &&
+      sh -c "sh db/deploy.sh &&
              exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
     volumes:
       - ./backend:/app
@@ -215,6 +223,13 @@ services:
       ENVIRONMENT: development
       DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-docconnect}:${POSTGRES_PASSWORD:-docconnect}@postgres:5432/${POSTGRES_DB:-docconnect}"
       TIMEZONE: "${TIMEZONE:-Asia/Kolkata}"
+      # backend/Dockerfile sets this for every container, so this line is redundant --
+      # until it is not. This is a `tools`-profile service, run by hand every few weeks,
+      # so its image is the one most likely to be months stale and missing the ENV. The
+      # failure when it is missing reads "No 'script_location' key found in
+      # configuration", which says nothing about a stale image. Two lines to never debug
+      # that again.
+      ALEMBIC_CONFIG: db/alembic.ini
     volumes:
       - ./backend:/app
     depends_on:

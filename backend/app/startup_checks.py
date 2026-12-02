@@ -104,6 +104,13 @@ def collect_problems(s: Settings) -> list[str]:
             "ENABLED_FEATURES until you have a provider."
         )
 
+    if not s.admin_mfa_required:
+        problems.append(
+            "ADMIN_MFA_REQUIRED is off, so an administrator can read every patient record "
+            "with a password alone. It is meant to be off only on a laptop, where the dev "
+            "compose file sets it. Remove ADMIN_MFA_REQUIRED from this environment."
+        )
+
     if s.emr_webhook_url and not s.emr_webhook_secret:
         problems.append(
             "EMR_WEBHOOK_URL is set with no EMR_WEBHOOK_SECRET, so patient events would "

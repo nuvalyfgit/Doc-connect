@@ -29,61 +29,6 @@ check_production_config(settings)
 _DOCS_PATHS = ("/docs", "/redoc", "/openapi.json")
 
 
-async def _warn_about_leftover_bootstrap_password() -> None:
-    """Complain, at error level, on every start of a protected environment that still
-    carries the first administrator's password.
-
-    `DOCCONNECT_ADMIN_PASSWORD` exists so the bootstrap can be configured in `.env` like
-    everything else. It has exactly one use, and after it the account lives in the
-    database with only its hash stored -- so the plaintext is no longer configuration,
-    it is a copy of the credentials to the most privileged account on the platform,
-    sitting in the process environment and in the deployment platform's UI, where it is
-    readable by anyone with access to either.
-
-    This used to *refuse to start* in that state, on the belief that a container which
-    fails to start fails the deploy while the previous release keeps serving. That is
-    not how this deploys. Dokploy runs `docker compose up -d`, which stops the old
-    container before starting the new one, and a host reboot, a Docker restart or an
-    out-of-memory kill restarts the only container there is. So a forgotten variable
-    was a time bomb: the first deploy booted, and the next restart of any kind -- days
-    later, at 3am -- crash-looped the API and took bookings and sign-in down with it.
-    Taking the platform offline is a worse outcome than the risk being guarded against.
-
-    So it is an error log on every start instead, which reaches Sentry when that is
-    configured, plus the same line in the logs Dokploy shows. Loud and repeated, never
-    fatal. The check needs the database, which is why it is here rather than in
-    `startup_checks`.
-    """
-    if not settings.is_protected or not settings.admin_bootstrap_password:
-        return
-
-    from sqlalchemy import func, select
-
-    from app.db import SessionLocal
-    from app.models import Role, User
-
-    try:
-        async with SessionLocal() as db:
-            existing = await db.scalar(select(func.count(User.id)).where(User.role == Role.super_admin))
-    except Exception as e:
-        # A database that cannot be reached is a different problem with its own error.
-        # Do not turn it into a confusing complaint about an environment variable.
-        log.warning("could not check for a leftover bootstrap password: %s", e)
-        return
-
-    if existing:
-        log.error(
-            "DOCCONNECT_ADMIN_PASSWORD is still set, and a platform administrator "
-            "already exists. The variable has no remaining purpose -- the account is "
-            "stored as a hash -- so all it does now is keep a plaintext password for "
-            "your most privileged account in the environment and in your deployment "
-            "platform's UI. Remove DOCCONNECT_ADMIN_PASSWORD (and DOCCONNECT_ADMIN_EMAIL / "
-            "DOCCONNECT_ADMIN_NAME) and redeploy. To add another administrator later, "
-            "set them again for that one deploy, or pass the password inline: "
-            "DOCCONNECT_ADMIN_PASSWORD='...' python -m app.create_admin --email ..."
-        )
-
-
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     """Start-up and shutdown.
@@ -102,8 +47,15 @@ async def lifespan(_: FastAPI):
     if settings.auto_create_tables:
         await create_all()
 
-    # After the schema exists, so the check can actually query it.
-    await _warn_about_leftover_bootstrap_password()
+    # There used to be a check here that complained about DOCCONNECT_ADMIN_PASSWORD
+    # still being set once an administrator existed (task P1-34). It is gone because the
+    # variable now has a standing purpose: `db/deploy.sh` runs
+    # `create_admin --ensure` on every deploy, so the password is what gives a fresh
+    # database -- a new environment, a restored backup, a rebuilt volume -- an
+    # administrator with no manual step. Complaining about it on every start would be
+    # noise that teaches people to ignore the log. The residual risk (an admin password
+    # living in the deployment platform's environment tab) is documented where someone
+    # deciding about it will read it: .env.example section 6 and backend/db/README.md.
 
     tasks: list[asyncio.Task] = []
     if settings.run_background_jobs:

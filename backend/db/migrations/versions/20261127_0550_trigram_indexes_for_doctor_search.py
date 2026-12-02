@@ -7,7 +7,7 @@ useless — PostgreSQL has to read every row and test the pattern.
 `pg_trgm` is the index type that can answer a pattern with a wildcard at both ends. It
 splits text into three-character sequences and indexes those, so `%derma%` becomes a
 lookup rather than a scan. The extension is already created by
-`docker/postgres/init/01-extensions.sql` and by the baseline for new databases; this
+`db/init/01-extensions.sql` and by the baseline for new databases; this
 adds the indexes that use it.
 
 These are expression indexes, matching exactly what the query computes:

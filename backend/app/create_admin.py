@@ -176,6 +176,89 @@ async def create_admin(email: str, name: str, role_name: str, clinic_id: int | N
         return user.id
 
 
+async def ensure_admin() -> int:
+    """Create the first platform administrator if the database has none. Idempotent.
+
+    This is what `db/deploy.sh` runs after `alembic upgrade head`, so a database with no
+    administrator -- a first deploy, a new environment, a restored backup, a rebuilt
+    volume -- comes up with a way in and no manual step. Every deploy after that finds
+    the account and does nothing.
+
+    Three rules, each of which exists because the alternative bites:
+
+    1. It NEVER touches an existing account. Changing DOCCONNECT_ADMIN_PASSWORD does not
+       reset the password -- if it did, anybody who can read the deployment platform's
+       environment tab could take the most privileged account on the platform by editing
+       a variable and redeploying. Rotate it from the admin panel instead.
+
+    2. It skips as soon as ANY super_admin exists, not just one matching this address.
+       The job is "guarantee a way in", so editing the address in `.env` must not quietly
+       accumulate a second administrator on the next deploy; `python -m app.create_admin
+       --email ...` is the explicit way to add one. A deactivated administrator also
+       counts: deactivating is deliberate, and silently restoring access would be worse
+       than locking yourself out of a server you can still get a shell on.
+
+    3. It NEVER fails. The caller chains it before uvicorn with `&&`, so a non-zero exit
+       here would stop the API serving -- exactly the trap of task P1-34, where refusing
+       to boot over a leftover variable turned a forgotten line into a 3am outage. A
+       missing, weak or unusable password logs an error and leaves the platform running
+       for patients and doctors; the deploy gate in `.github/workflows/deploy.yml` is
+       where a broken bootstrap is supposed to be caught, because that can fail safely.
+    """
+    email = bootstrap_value("DOCCONNECT_ADMIN_EMAIL", "admin_bootstrap_email")
+    name = bootstrap_value("DOCCONNECT_ADMIN_NAME", "admin_bootstrap_name")
+    password = bootstrap_value("DOCCONNECT_ADMIN_PASSWORD", "admin_bootstrap_password")
+
+    if not any((email, name, password)):
+        print("ensure-admin: no DOCCONNECT_ADMIN_* configured; nothing to do")
+        return 0
+
+    missing = [
+        var
+        for var, value in (
+            ("DOCCONNECT_ADMIN_EMAIL", email),
+            ("DOCCONNECT_ADMIN_NAME", name),
+            ("DOCCONNECT_ADMIN_PASSWORD", password),
+        )
+        if not value
+    ]
+    if missing:
+        print(
+            f"ensure-admin: ERROR {', '.join(missing)} not set, so no administrator can be "
+            "created. The platform is serving; set them and redeploy.",
+            file=sys.stderr,
+        )
+        return 0
+
+    try:
+        async with engine.begin() as conn:
+            if not await conn.run_sync(_schema_ready):
+                print(
+                    "ensure-admin: ERROR the database has no tables. Migrations should have "
+                    "run before this; check the deploy log above.",
+                    file=sys.stderr,
+                )
+                return 0
+
+        async with SessionLocal() as db:
+            existing = await db.scalar(
+                select(User.email).where(User.role == Role.super_admin).order_by(User.id).limit(1)
+            )
+        if existing:
+            print(f"ensure-admin: a platform administrator already exists ({existing}); unchanged")
+            return 0
+
+        await create_admin(email, name, "super_admin", None)
+        print("ensure-admin: created the first platform administrator")
+        return 0
+    except Problem as e:
+        print(f"ensure-admin: ERROR {e}", file=sys.stderr)
+        return 0
+    except Exception as e:  # rule 3 above: never fail the deploy, whatever happened
+        print(f"ensure-admin: ERROR unexpected {type(e).__name__}: {e}", file=sys.stderr)
+        return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="python -m app.create_admin",
@@ -198,10 +281,20 @@ def main(argv: list[str] | None = None) -> int:
         help="default: super_admin",
     )
     ap.add_argument("--clinic-id", type=int, default=None, help="required for a clinic_admin")
+    ap.add_argument(
+        "--ensure",
+        action="store_true",
+        help="create the first administrator only if the database has none, and never "
+        "fail: for running on every deploy (see db/deploy.sh)",
+    )
     args = ap.parse_args(argv)
 
     async def run() -> int:
         try:
+            # Before resolve_identity, which raises when a value is missing. --ensure
+            # reports that itself and still exits 0, because it runs ahead of uvicorn.
+            if args.ensure:
+                return await ensure_admin()
             email, name = resolve_identity(args.email, args.name)
             await create_admin(email, name, args.role, args.clinic_id)
             return 0

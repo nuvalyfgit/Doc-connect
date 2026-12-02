@@ -173,7 +173,26 @@ async def test_doctor_link_has_zero_commission(clients):
     )
     assert r.status_code == 201 and r.json()["channel"] == "doctor_link" and r.json()["commission"] == 0
 
+    # by_channel_month counts COMPLETED visits since the 1st. This used to assert on it
+    # straight after booking -- a booking that is not completed and so can never appear.
+    # It passed only because the demo seed holds completed doctor-link visits from
+    # earlier in the month, so it failed on the 1st of every month (found 2026-12-01).
+    # Complete this booking, then check it is counted, at zero commission.
+    from sqlalchemy import update
+
+    from app.db import SessionLocal
+    from app.models import Appointment, AppointmentStatus
+
+    async with SessionLocal() as db:
+        await db.execute(
+            update(Appointment)
+            .where(Appointment.id == r.json()["id"])
+            .values(status=AppointmentStatus.completed)
+        )
+        await db.commit()
+
     stats = (await doc.get("/api/doctor/stats")).json()
     assert "doctor_link" in stats["by_channel_month"]
+    assert stats["by_channel_month"]["doctor_link"]["commission"] == 0
     csv_text = (await doc.get("/api/doctor/patients/export")).text
     assert csv_text.startswith("name,phone,email,visits,last_visit")

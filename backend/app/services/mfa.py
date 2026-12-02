@@ -13,10 +13,13 @@ transit could be used again moments later.
 """
 
 import hashlib
+import hmac
 import logging
+import re
 import secrets
 import time
 
+import bcrypt
 import pyotp
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -85,10 +88,45 @@ def verify_totp(secret: str, code: str, user_id: int) -> bool:
 # ---------------------------------------------------------------- recovery codes
 
 
-def _hash_code(code: str) -> str:
-    """Hashed with the app secret, like the OTP codes. These are short and
-    high-entropy, so a keyed digest is enough; bcrypt per attempt is not needed."""
-    return hashlib.sha256(f"recovery:{code.strip().lower()}:{settings.jwt_secret}".encode()).hexdigest()
+# 10 lowercase hex characters once the dash and spaces are dropped: secrets.token_hex(5).
+_RECOVERY_SHAPE = re.compile(r"^[0-9a-f]{10}$")
+# bcrypt cost for recovery codes. Lower than a password's (12) on purpose: each code is
+# 40 random bits, not a human-chosen word, so the work factor only has to make an
+# offline search of a stolen table impractical -- at 10 that is months per code -- while
+# checking a user's eight codes stays well under a second.
+_RECOVERY_ROUNDS = 10
+
+
+def _normalise(code: str) -> str:
+    return (code or "").strip().lower().replace("-", "").replace(" ", "")
+
+
+def _hash_code(raw: str) -> str:
+    """Salted bcrypt, keyed to nothing (SEC-04).
+
+    These used to be SHA-256 peppered with JWT_SECRET. That made rotating JWT_SECRET --
+    the right response to a leak -- silently invalidate every administrator's recovery
+    codes, so the first rotation after MFA enforcement would have locked out anyone who
+    then lost their phone. A per-code salt needs no shared secret, so rotation no
+    longer touches them.
+    """
+    return bcrypt.hashpw(raw.encode(), bcrypt.gensalt(rounds=_RECOVERY_ROUNDS)).decode()
+
+
+def _legacy_hash(raw: str) -> str:
+    """The pre-SEC-04 scheme, honoured only so a code issued under it keeps working.
+    None should exist -- there was no enrolment screen -- but an administrator could
+    have enrolled through the API by hand, and failing them would be a lockout."""
+    return hashlib.sha256(f"recovery:{raw}:{settings.jwt_secret}".encode()).hexdigest()
+
+
+def _matches(raw: str, stored: str) -> bool:
+    if stored.startswith("$2"):  # bcrypt
+        try:
+            return bcrypt.checkpw(raw.encode(), stored.encode())
+        except ValueError:
+            return False
+    return hmac.compare_digest(stored, _legacy_hash(raw))
 
 
 def _format(raw: str) -> str:
@@ -112,21 +150,24 @@ async def issue_recovery_codes(db: AsyncSession, user: User) -> list[str]:
 
 
 async def consume_recovery_code(db: AsyncSession, user: User, code: str) -> bool:
-    """Spend one code. Single use — marked, never deleted, so the audit trail keeps it."""
-    raw = (code or "").strip().lower().replace("-", "").replace(" ", "")
-    if not raw:
+    """Spend one code. Single use — marked, never deleted, so the audit trail keeps it.
+
+    Salted hashes cannot be looked up, so this checks the user's unused codes in turn
+    (at most eight). Anything not shaped like a recovery code is turned away before any
+    hashing, which keeps a mistyped six-digit authenticator code from costing eight
+    bcrypt checks.
+    """
+    raw = _normalise(code)
+    if not _RECOVERY_SHAPE.match(raw):
         return False
-    row = await db.scalar(
-        select(RecoveryCode).where(
-            RecoveryCode.user_id == user.id,
-            RecoveryCode.code_hash == _hash_code(raw),
-            RecoveryCode.used_at.is_(None),
-        )
+    rows = await db.scalars(
+        select(RecoveryCode).where(RecoveryCode.user_id == user.id, RecoveryCode.used_at.is_(None))
     )
-    if not row:
-        return False
-    row.used_at = now_local()
-    return True
+    for row in rows:
+        if _matches(raw, row.code_hash):
+            row.used_at = now_local()
+            return True
+    return False
 
 
 async def remaining_recovery_codes(db: AsyncSession, user_id: int) -> int:

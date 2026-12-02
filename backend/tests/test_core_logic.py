@@ -42,13 +42,32 @@ from app.security import hash_password
 from app.services import platform_settings
 from app.services import verification as v
 from app.services.booking import commission_for
+from app.services.clock import today_local
 from app.services.queue import avg_consult_minutes, queue_state
 from app.services.slots import BOOKING_LEAD, Slot, availability, day_slots, first_open
 from tests.conftest import QueryCounter
 
 pytestmark = pytest.mark.asyncio
 
-MONDAY = date(2026, 11, 30)  # a Monday, so weekday() == 0
+# The next Monday, always strictly in the future.
+#
+# This was `date(2026, 11, 30)`, chosen because it is a Monday — and it worked until
+# 2026-11-30 arrived. The slot engine hides slots whose start has passed
+# (`cutoff = now_local() + BOOKING_LEAD` in slots.py), so once that date became today
+# and the clock passed 10:00, `test_a_booked_slot_is_not_offered_again` and
+# `test_a_cancelled_booking_releases_its_slot` began failing on the calendar rather
+# than on anything in the code. A fixed date in a test that asserts availability is a
+# time bomb; computing it keeps the booking window ahead of now, forever.
+#
+# today_local(), not date.today(): the engine reasons in Asia/Kolkata, and near
+# midnight UTC the container's own date is the previous day there.
+_TODAY = today_local()
+MONDAY = _TODAY + timedelta(days=7 - _TODAY.weekday())  # weekday() == 0, never today
+
+
+def monday_at(hour: int, minute: int = 0) -> datetime:
+    """A wall-clock time on MONDAY, the day these tests schedule against."""
+    return datetime.combine(MONDAY, time(hour, minute))
 
 
 # ---------------------------------------------------------------- fixtures
@@ -181,15 +200,15 @@ class TestSlotGeneration:
         rules = [rule(practice, 0, "10:00", "11:00")]
         slots = day_slots(practice, rules, MONDAY)
         assert len(slots) == 4
-        assert slots[0] == (datetime(2026, 11, 30, 10, 0), datetime(2026, 11, 30, 10, 15))
-        assert slots[-1][1] == datetime(2026, 11, 30, 11, 0)
+        assert slots[0] == (monday_at(10, 0), monday_at(10, 15))
+        assert slots[-1][1] == monday_at(11, 0)
 
     async def test_a_slot_that_would_overrun_the_session_is_not_offered(self, db):
         """10:00-10:50 at 20 minutes gives two slots, not two and a half."""
         _, practice = await make_practice(db, slot_minutes=20)
         slots = day_slots(practice, [rule(practice, 0, "10:00", "10:50")], MONDAY)
         assert len(slots) == 2
-        assert slots[-1][1] == datetime(2026, 11, 30, 10, 40)
+        assert slots[-1][1] == monday_at(10, 40)
 
     async def test_only_rules_for_that_weekday_apply(self, db):
         _, practice = await make_practice(db)
@@ -211,20 +230,20 @@ class TestAvailability:
         doctor, practice = await make_practice(db)
         db.add(rule(practice, 0, "10:00", "11:00"))
         profile = await add_patient(db)
-        taken = datetime(2026, 11, 30, 10, 15)
+        taken = monday_at(10, 15)
         await book(db, practice, doctor, profile, start=taken, token=2)
         await db.commit()
 
         per_day = (await availability(db, [practice], MONDAY, 1))[practice.id][MONDAY]
         by_start = {s.start: s for s in per_day}
         assert by_start[taken].available is False
-        assert by_start[datetime(2026, 11, 30, 10, 0)].available is True
+        assert by_start[monday_at(10, 0)].available is True
 
     async def test_a_cancelled_booking_releases_its_slot(self, db):
         doctor, practice = await make_practice(db)
         db.add(rule(practice, 0, "10:00", "11:00"))
         profile = await add_patient(db)
-        freed = datetime(2026, 11, 30, 10, 30)
+        freed = monday_at(10, 30)
         await book(
             db,
             practice,
@@ -247,8 +266,8 @@ class TestAvailability:
         db.add(
             ScheduleBlock(
                 practice_id=practice.id,
-                start_at=datetime(2026, 11, 30, 10, 30),
-                end_at=datetime(2026, 11, 30, 11, 0),
+                start_at=monday_at(10, 30),
+                end_at=monday_at(11, 0),
                 reason="Ward round",
             )
         )
@@ -256,10 +275,10 @@ class TestAvailability:
 
         per_day = (await availability(db, [practice], MONDAY, 1))[practice.id][MONDAY]
         starts = {s.start for s in per_day}
-        assert datetime(2026, 11, 30, 10, 30) not in starts
-        assert datetime(2026, 11, 30, 10, 45) not in starts
-        assert datetime(2026, 11, 30, 10, 15) in starts
-        assert datetime(2026, 11, 30, 11, 0) in starts
+        assert monday_at(10, 30) not in starts
+        assert monday_at(10, 45) not in starts
+        assert monday_at(10, 15) in starts
+        assert monday_at(11, 0) in starts
 
     @pytest.mark.critical
     async def test_a_closed_day_offers_nothing_bookable(self, db):
@@ -269,7 +288,7 @@ class TestAvailability:
             QueueSession(
                 practice_id=practice.id,
                 visit_date=MONDAY,
-                closed_at=datetime(2026, 11, 30, 9, 0),
+                closed_at=monday_at(9, 0),
             )
         )
         await db.commit()
@@ -298,7 +317,7 @@ class TestAvailability:
     async def test_first_open_finds_the_earliest_day_with_room(self, db):
         tue = MONDAY + timedelta(days=1)
         per_day = {
-            MONDAY: [Slot(datetime(2026, 11, 30, 10, 0), datetime(2026, 11, 30, 10, 15), 1, False)],
+            MONDAY: [Slot(monday_at(10, 0), monday_at(10, 15), 1, False)],
             tue: [
                 Slot(datetime(2026, 12, 1, 10, 0), datetime(2026, 12, 1, 10, 15), 1, True),
                 Slot(datetime(2026, 12, 1, 10, 15), datetime(2026, 12, 1, 10, 30), 2, True),
@@ -309,7 +328,7 @@ class TestAvailability:
         assert len(slots) == 2
 
     async def test_first_open_is_honest_when_nothing_is_free(self, db):
-        per_day = {MONDAY: [Slot(datetime(2026, 11, 30, 10, 0), datetime(2026, 11, 30, 10, 15), 1, False)]}
+        per_day = {MONDAY: [Slot(monday_at(10, 0), monday_at(10, 15), 1, False)]}
         assert first_open(per_day) == (None, [])
 
 
@@ -390,7 +409,7 @@ class TestQueueOrdering:
                 practice,
                 doctor,
                 profile,
-                start=datetime(2026, 11, 30, 10, 0) + timedelta(minutes=i * 15),
+                start=monday_at(10, 0) + timedelta(minutes=i * 15),
                 token=i + 1,
                 visit_date=MONDAY,
             )
@@ -411,7 +430,7 @@ class TestQueueOrdering:
             practice,
             doctor,
             profile,
-            start=datetime(2026, 11, 30, 10, 0),
+            start=monday_at(10, 0),
             token=1,
             visit_date=MONDAY,
         )
@@ -420,7 +439,7 @@ class TestQueueOrdering:
             practice,
             doctor,
             profile,
-            start=datetime(2026, 11, 30, 12, 0),
+            start=monday_at(12, 0),
             token=9,
             visit_date=MONDAY,
         )
@@ -444,7 +463,7 @@ class TestQueueOrdering:
             practice,
             doctor,
             profile,
-            start=datetime(2026, 11, 30, 11, 0),
+            start=monday_at(11, 0),
             token=5,
             visit_date=MONDAY,
         )
@@ -458,7 +477,7 @@ class TestQueueOrdering:
             status=AppointmentStatus.checked_in,
             source=AppointmentSource.walk_in,
             visit_date=MONDAY,
-            created_at=datetime(2026, 11, 30, 10, 5),
+            created_at=monday_at(10, 5),
         )
         await db.commit()
 
@@ -519,18 +538,18 @@ class TestQueueOrdering:
             practice,
             doctor,
             profile,
-            start=datetime(2026, 11, 30, 10, 0),
+            start=monday_at(10, 0),
             token=1,
             status=AppointmentStatus.in_consult,
             visit_date=MONDAY,
         )
-        serving.started_at = datetime(2026, 11, 30, 10, 2)
+        serving.started_at = monday_at(10, 2)
         await book(
             db,
             practice,
             doctor,
             profile,
-            start=datetime(2026, 11, 30, 10, 15),
+            start=monday_at(10, 15),
             token=2,
             visit_date=MONDAY,
         )
@@ -560,13 +579,13 @@ class TestQueueOrdering:
                 practice,
                 doctor,
                 profile,
-                start=datetime(2026, 11, 30, 10, 0) + timedelta(minutes=i * 15),
+                start=monday_at(10, 0) + timedelta(minutes=i * 15),
                 token=i + 1,
                 status=status,
                 visit_date=MONDAY,
             )
             if status is AppointmentStatus.completed:
-                a.completed_at = datetime(2026, 11, 30, 10, 20)
+                a.completed_at = monday_at(10, 20)
         await db.commit()
 
         state = await queue_state(db, practice, MONDAY)

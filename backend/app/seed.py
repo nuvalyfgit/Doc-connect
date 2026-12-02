@@ -372,7 +372,9 @@ def _head_revision() -> str | None:
     from alembic.config import Config
     from alembic.script import ScriptDirectory
 
-    ini = Path(__file__).resolve().parent.parent / "alembic.ini"
+    # backend/db/alembic.ini. `script_location` in there is %(here)s-relative, so
+    # ScriptDirectory resolves the revisions no matter what the working directory is.
+    ini = Path(__file__).resolve().parent.parent / "db" / "alembic.ini"
     if not ini.exists():
         return None
     return ScriptDirectory.from_config(Config(str(ini))).get_current_head()

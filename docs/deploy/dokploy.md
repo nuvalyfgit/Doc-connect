@@ -27,6 +27,12 @@ proxies `/api/*` to the backend over the private network. That is what keeps the
 cookies first-party and leaves the API with no public surface at all — so there is
 nothing to harden on a second domain, because there isn't one.
 
+Two networks. Dokploy's `dokploy-network` is shared by **every** app on the server, so
+anything on it can be reached by all of them; only `frontend` and `backend` join it. The
+database, Redis, the worker and the backup job live on this deployment's own `private`
+network, which nothing else on the server can see. Never add a domain to `postgres` or
+`redis` — that would put them back on the shared network.
+
 `worker` runs the outbox delivery and visit reminders. It is deliberately a separate
 service: while those loops ran inside the API, the app could not be scaled past one
 instance without double-delivering every EMR event and sending every reminder twice.
@@ -50,15 +56,17 @@ have working defaults.
 
 ```ini
 PUBLIC_URL=https://docconnect.yourdomain.com
-ALLOWED_HOSTS=docconnect.yourdomain.com
+ALLOWED_HOSTS=
 ```
 
 - `PUBLIC_URL` must be the **https** URL with **no trailing slash**, and must match the
   domain you add in Dokploy's Domains tab exactly. It drives CORS, canonical URLs, Open
   Graph tags and the sitemap, so a mismatch shows up as a broken API *and* wrong SEO.
-- `ALLOWED_HOSTS` is the same host without the scheme. Add `www.` as a second
-  comma-separated entry if you serve that too. The internal container names are always
-  allowed alongside it, so this cannot break the health checks or the API proxy.
+- `ALLOWED_HOSTS` can stay empty: production then accepts only `PUBLIC_URL`'s host, plus
+  the internal container names, and refuses any other `Host` header. List extra names
+  only if the backend is ever reached on another hostname — it is not, in this setup,
+  because only the frontend has a domain. Serving `www.` too needs nothing here: the
+  frontend proxies to the backend by its internal name either way.
 
 ### Step 2 — the three secrets (generate, don't invent)
 
@@ -246,60 +254,81 @@ the server first, then give Traefik a few seconds for the certificate.
 
 Do **not** add a domain for `backend`. It is reached only through the frontend proxy.
 
-## Step 4 — deploy, then create your administrator
+## Step 4 — deploy
 
 Press **Deploy**. The first build takes several minutes; after that layers are cached.
 
-The backend runs `alembic upgrade head` before serving, so new code never runs against a
-schema that did not migrate. Be clear about what a failure costs, though: Dokploy deploys
-a compose stack with `docker compose up -d`, which **stops the old backend before
-starting the new one**. A failed migration therefore leaves the API down — the container
-restarts and retries — until you fix it or redeploy the previous commit. Each migration
-runs in a transaction, so a failed one leaves the schema on the previous revision and the
-redeploy works. (A failed *build* is gentler: the old containers keep running while
-images build, so that does leave the previous release serving.)
+Everything the database needs happens by itself, on this deploy and every one after it.
+The backend runs `db/deploy.sh` before serving (see `backend/db/README.md`), which:
 
-Then, once it is healthy — **Terminal** tab on the `backend` service:
+1. applies any new migrations — `alembic upgrade head`;
+2. prints the revision the schema is now on;
+3. creates your platform administrator **if the database has none**.
 
-```bash
-python -m app.create_admin
-```
+So there is no manual step, and a rebuilt volume or a restored backup comes back up
+usable rather than locked. Step 3 of that list reads `DOCCONNECT_ADMIN_EMAIL`,
+`DOCCONNECT_ADMIN_NAME` and `DOCCONNECT_ADMIN_PASSWORD` from the environment you filled
+in at Step 6, and skips silently once an administrator exists. Sign in at
+`https://your-domain.com/admin/login`.
 
-No arguments: it reads `DOCCONNECT_ADMIN_EMAIL`, `DOCCONNECT_ADMIN_NAME` and
-`DOCCONNECT_ADMIN_PASSWORD` from the `.env` you filled in at Step 6. If you would rather
-not put the password in the file, leave it blank and pass everything at the prompt
-instead:
+### What a failure costs
 
-```bash
-python -m app.create_admin --email you@example.com --name "Your Name"
-```
+The migration step **is** allowed to fail the deploy, deliberately — new code against a
+schema that did not migrate is worse than no service. Be clear about the cost, though:
+Dokploy deploys a compose stack with `docker compose up -d`, which **stops the old
+backend before starting the new one**. A failed migration therefore leaves the API down —
+the container restarts and retries — until you fix it or redeploy the previous commit.
+Each migration runs in a transaction, so a failed one leaves the schema on the previous
+revision and the redeploy works. (A failed *build* is gentler: the old containers keep
+running while images build, so that does leave the previous release serving.)
 
-Either way the password is never a command-line argument — argv shows up in shell
-history, in `ps` output and in `docker inspect`.
+The administrator step is the opposite: it **never** fails the deploy. A missing or weak
+password means no administrator is created, the reason is logged, and patients and
+doctors keep working. That asymmetry is on purpose — an earlier version of this project
+refused to boot over a bootstrap variable, which turned a forgotten line into an outage
+on the next restart of any kind.
 
-This is the only way to create an administrator. The demo seeder calls `drop_all()` and
-refuses to run outside a throwaway environment, so there is no account until you make
-one. Sign in at `https://your-domain.com/admin/login`.
+Broken bootstraps are meant to be caught before they ship: the gate in
+`.github/workflows/deploy.yml` runs the real `db/deploy.sh` against a throwaway
+PostgreSQL, twice, and asserts exactly one administrator exists afterwards. That can fail
+safely, because nothing has been replaced yet.
 
-### Then delete the bootstrap lines from `.env`
+### Then set up your authenticator app
 
-Remove `DOCCONNECT_ADMIN_PASSWORD`, `DOCCONNECT_ADMIN_EMAIL` and
-`DOCCONNECT_ADMIN_NAME` from Dokploy's Environment tab and redeploy.
+Sign in at `https://your-domain.com/admin/login`. The dashboard sends you straight to
+**Security** to set up an authenticator app (Google Authenticator, Microsoft
+Authenticator, 1Password, Authy): scan the QR code, enter the 6-digit code, and save the
+**recovery codes** it shows — they are shown once, and each signs you in once if you lose
+your phone. Until this is done, nothing in the dashboard opens.
 
-Once the account exists the database holds only a hash of that password, so the
-plaintext is no longer configuration — it is a second copy of the credentials to the
-most privileged account on your platform, sitting in a UI that several people may be
-able to open.
+**Do it right after the first deploy.** Until an administrator has enrolled, their password
+alone is enough to complete the setup, so the window should be minutes, not days. After
+that, every sign-in asks for a code.
 
-**The app reminds you, loudly, on every start.** While the password is still set *and*
-an administrator exists, a protected environment logs an error naming the variables to
-delete — in Dokploy's logs, and in Sentry if `SENTRY_DSN` is set. It deliberately does
-not refuse to start. An earlier version did, and that made forgetting a time bomb:
-Dokploy stops the old container before starting the new one, and a reboot restarts the
-only container there is, so the next restart of any kind took the API down.
+### Keep the bootstrap variables
 
-To add another administrator later, set the variables again for that one deploy, or pass
-them inline for a single command:
+Leave `DOCCONNECT_ADMIN_EMAIL`, `DOCCONNECT_ADMIN_NAME` and `DOCCONNECT_ADMIN_PASSWORD`
+in place. Earlier versions of this guide told you to delete them after the first deploy;
+that is no longer right, because they are what lets a fresh database become usable
+without a shell.
+
+Two things that surprise people:
+
+- **Editing the password here does not change the account.** Once an administrator
+  exists the bootstrap never touches it. If it did, anyone who can open Dokploy's
+  Environment tab could take the most privileged account on the platform by editing a
+  line and redeploying. Change the password from the admin panel.
+- **Editing the address does not add a second administrator.** The bootstrap stops as
+  soon as any administrator exists.
+
+The trade-off, stated plainly: an admin password lives in Dokploy's Environment tab for
+as long as the service does. Whoever can read that tab can already read `JWT_SECRET` and
+your database password, so it is not a new class of access — but treat that tab as the
+credential it is, and keep the member list short.
+
+To add another administrator on purpose, pass it inline for a single command — the
+password is never a command-line argument, because argv shows up in shell history, in
+`ps` output and in `docker inspect`:
 
 ```bash
 DOCCONNECT_ADMIN_PASSWORD='...' python -m app.create_admin --email second@example.com --name "Second Admin"
@@ -432,7 +461,7 @@ so a restore gives you rows referencing objects; the two have to cover the same 
   persists. If you would rather use a Dokploy-managed database, create it separately and
   point `DATABASE_URL` at it — then drop the `postgres` service and its `depends_on`
   entries.
-- **PostGIS and pg_trgm** are created on first init by `docker/postgres/init/`. The
+- **PostGIS and pg_trgm** are created on first init by `backend/db/init/`. The
   search migration also creates `pg_trgm` itself if missing, so a managed database
   without the init script still works.
 - **One backend worker process** (`--workers 1`), because a second would duplicate
@@ -455,6 +484,9 @@ so a restore gives you rows referencing objects; the two have to cover the same 
 | Backend restarting on an `alembic` error; `/api/*` fails | A migration failed and the API is **down** (the old container was already stopped). Fix the migration, or redeploy the previous commit — the failed migration rolled back, so the schema is still on the old revision |
 | 502 from Traefik | Domain points at the wrong service or port. It is `frontend` on `3000` |
 | Pages load, `/api/*` returns 500 | The frontend cannot reach the backend. Check both are on `dokploy-network` |
+| Backend restarting with `could not translate host name "docconnect-postgres"` | The database is not on the `private` network, or someone renamed its alias. Both are in `docker-compose.dokploy.yml` |
+| Every dashboard page sends you to **Security** | You have not finished setting up your authenticator app. That is by design — see Step 4 |
+| `/api/*` returns `400 Invalid host header` | The backend was reached on a hostname that is not `PUBLIC_URL`'s. Add it to `ALLOWED_HOSTS` |
 | `/api/ready` → `"redis":"not configured"` | `REDIS_URL` is unset or the password does not match. Rate limits fall back to per-instance counters; the site still works |
 | Documents vanish after a redeploy | The uploads volume was recreated, or `UPLOAD_DIR` does not point at it |
 

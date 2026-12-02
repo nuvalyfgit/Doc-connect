@@ -13,6 +13,13 @@ type Extra = { name: string; label: string; type?: string; options?: { value: st
 
 const HOME: Record<Portal, string> = { patient: "/appointments", doctor: "/doctor", admin: "/admin" };
 
+/**
+ * What a sign-in can answer. Administrators with a second factor get `mfa_required`
+ * and a short-lived `mfa_token` instead of a session; one who must set a second factor
+ * up gets a session confined to that (`mfa_enrolment_required`).
+ */
+type LoginResult = { mfa_required?: boolean; mfa_token?: string; mfa_enrolment_required?: boolean } | null;
+
 export function AuthForm({
   portal,
   mode,
@@ -37,6 +44,14 @@ export function AuthForm({
   const qc = useQueryClient();
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
+  // Set once the password is accepted and a second factor is still needed.
+  const [mfaToken, setMfaToken] = useState<string | null>(null);
+
+  async function signedIn() {
+    await qc.invalidateQueries({ queryKey: ["me", portal] });
+    const next = params.get("next");
+    router.replace(next && next.startsWith("/") ? next : HOME[portal]);
+  }
 
   async function submit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -45,17 +60,79 @@ export function AuthForm({
     const data = Object.fromEntries(new FormData(e.currentTarget)) as Record<string, string | number>;
     for (const f of fields ?? []) if (f.type === "number" && data[f.name] !== undefined) data[f.name] = Number(data[f.name]);
     try {
-      await post(endpoint, data);
-      await qc.invalidateQueries({ queryKey: ["me", portal] });
-      const next = params.get("next");
-      router.replace(next && next.startsWith("/") ? next : HOME[portal]);
+      const res = await post<LoginResult>(endpoint, data);
+      if (res?.mfa_required && res.mfa_token) {
+        // No session yet: this used to be ignored and the redirect bounced straight back
+        // here, so an administrator who had set up MFA could not sign in at all.
+        setMfaToken(res.mfa_token);
+        setBusy(false);
+        return;
+      }
+      if (res?.mfa_enrolment_required && portal === "admin") {
+        await qc.invalidateQueries({ queryKey: ["me", portal] });
+        router.replace("/admin/security");
+        return;
+      }
+      await signedIn();
     } catch (e) {
       setErr(e instanceof ApiError ? e.message : "Couldn't reach the server. Is the API running?");
       setBusy(false);
     }
   }
 
+  async function submitCode(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!mfaToken) return;
+    setErr("");
+    setBusy(true);
+    const code = String(new FormData(e.currentTarget).get("code") ?? "").trim();
+    try {
+      await post(`/api/auth/${portal}/login/mfa`, { mfa_token: mfaToken, code });
+      await signedIn();
+    } catch (e) {
+      setErr(e instanceof ApiError ? e.message : "Couldn't reach the server. Is the API running?");
+      setBusy(false);
+    }
+  }
+
+  function startAgain() {
+    setMfaToken(null);
+    setErr("");
+    setBusy(false);
+  }
+
   const inputCls = cx("field", dark && "border-white/15 bg-white/[0.06] text-white placeholder:text-white/40 focus:border-lime focus:shadow-none");
+
+  if (mfaToken) {
+    return (
+      <div className={cx("w-full max-w-md", dark && "[&_.label]:text-white/70")}>
+        <h1 className={cx("display text-5xl font-bold", dark ? "text-white" : "text-ink")}>One more step.</h1>
+        <p className={cx("mt-3", dark ? "text-white/60" : "text-ink-2")}>Enter the 6-digit code from your authenticator app.</p>
+        <form onSubmit={submitCode} className="mt-8 space-y-4">
+          <Field label="Code" hint="Lost your phone? Enter one of your recovery codes instead.">
+            <input
+              name="code"
+              required
+              autoFocus
+              autoComplete="one-time-code"
+              inputMode="text"
+              spellCheck={false}
+              maxLength={11}
+              placeholder="123456"
+              className={cx(inputCls, "num tracking-[0.2em]")}
+            />
+          </Field>
+          {err && <div className="rounded-xl bg-[#fef2f2] px-4 py-3 text-sm font-semibold text-danger">{err}</div>}
+          <button disabled={busy} className={cx("btn h-12 w-full text-base", dark ? "btn-lime" : "btn-primary")}>
+            {busy ? <Spinner className={dark ? "text-brand-900" : "text-white"} /> : <>Verify <ArrowRight className="size-4" /></>}
+          </button>
+        </form>
+        <button type="button" onClick={startAgain} className={cx("mt-6 text-sm font-semibold underline-offset-4 hover:underline", dark ? "text-lime" : "text-brand")}>
+          Start again
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div className={cx("w-full max-w-md", dark && "[&_.label]:text-white/70")}>

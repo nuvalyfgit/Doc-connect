@@ -6,8 +6,13 @@
 # tab, and Deploy. Full walkthrough: docs/deploy/dokploy.md
 #
 # Conventions this file follows because Dokploy requires them:
-#   * every service joins the external `dokploy-network`, or they cannot reach each
-#     other and Traefik cannot reach the frontend
+#   * only the services Traefik or the frontend must reach join the external
+#     `dokploy-network`: frontend (it has the domain) and backend (the frontend's
+#     proxy reaches it there). Dokploy shares that network between EVERY app on the
+#     server, so anything on it is reachable by all of them. The database, Redis, the
+#     worker and the backup job live on this project's own `private` network instead
+#     (SEC-06) -- the isolation Dokploy documents at docs.dokploy.com/docs/core/networks.
+#     Never give `postgres` or `redis` a domain: that would put them back on it.
 #   * no `container_name` anywhere — it breaks Dokploy's logs and metrics
 #   * `expose` rather than `ports`, so nothing but Traefik can reach these containers
 #   * routing is NOT configured here. Add the domain in Dokploy's Domains tab and it
@@ -30,7 +35,7 @@ services:
       - pgdata:/var/lib/postgresql/data
       # Creates pg_trgm, unaccent and postgis on first init. The search migration also
       # creates pg_trgm itself if it is missing, so this is belt and braces.
-      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+      - ./backend/db/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       # -h 127.0.0.1 makes this a TCP probe, and that is the point. On first boot the
       # image runs a temporary server to create the database and run the init scripts,
@@ -45,12 +50,16 @@ services:
       retries: 12
       start_period: 30s
     restart: unless-stopped
-    networks: [dokploy-network]
+    networks:
+      private:
+        # Reached by this name only -- see `networks:` at the bottom.
+        aliases: [docconnect-postgres]
 
   redis:
     image: redis:7-alpine
-    # appendonly so the rate-limit counters survive a restart; a password because
-    # everything on dokploy-network can reach it.
+    # appendonly so the rate-limit counters survive a restart. Off dokploy-network
+    # now (SEC-06), so only this project's services can reach it; the password stays,
+    # because a second lock costs nothing.
     command:
       - redis-server
       - --appendonly
@@ -67,28 +76,38 @@ services:
     environment:
       REDIS_PASSWORD: "${REDIS_PASSWORD}"
     restart: unless-stopped
-    networks: [dokploy-network]
+    networks:
+      private:
+        aliases: [docconnect-redis]
 
   backend:
     build:
       context: ./backend
       target: prod
-    # Migrate, then serve. The `&&` means new code never serves against a schema that
-    # did not migrate. It does NOT mean the old release keeps serving: `docker compose
-    # up -d` (what Dokploy runs) stops the old container before starting this one, so a
-    # failed migration leaves the API down -- restarting and retrying the migration --
-    # until it is fixed or the previous commit is redeployed. Each migration runs in a
-    # transaction, so a failure leaves the schema at the previous revision and that
-    # redeploy works. A failed *build* is different: the old containers are still up
-    # while images build, so that does leave the previous release serving.
+    # Prepare the database, then serve. db/deploy.sh migrates and then creates the first
+    # platform administrator if the database has none, so a fresh volume or a restored
+    # backup comes up usable with no manual step. Full detail: backend/db/README.md.
+    #
+    # The `&&` means new code never serves against a schema that did not migrate. It does
+    # NOT mean the old release keeps serving: `docker compose up -d` (what Dokploy runs)
+    # stops the old container before starting this one, so a failed migration leaves the
+    # API down -- restarting and retrying the migration -- until it is fixed or the
+    # previous commit is redeployed. Each migration runs in a transaction, so a failure
+    # leaves the schema at the previous revision and that redeploy works. A failed *build*
+    # is different: the old containers are still up while images build, so that does leave
+    # the previous release serving.
+    #
+    # The administrator step inside deploy.sh deliberately cannot fail the deploy; the
+    # gate in .github/workflows/deploy.yml is where a broken bootstrap is caught, because
+    # that fails before anything is replaced.
     command:
       - sh
       - -c
-      - "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1"
+      - "sh db/deploy.sh && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1"
     environment:
       ENVIRONMENT: production
-      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-docconnect}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-docconnect}"
-      REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379/0"
+      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-docconnect}:${POSTGRES_PASSWORD}@docconnect-postgres:5432/${POSTGRES_DB:-docconnect}"
+      REDIS_URL: "redis://:${REDIS_PASSWORD}@docconnect-redis:6379/0"
       # Generate with: openssl rand -hex 32
       JWT_SECRET: "${JWT_SECRET:?JWT_SECRET is required}"
       CORS_ORIGINS: "${PUBLIC_URL:?PUBLIC_URL is required, e.g. https://docconnect.example.com}"
@@ -146,7 +165,8 @@ services:
       retries: 10
       start_period: 90s
     restart: unless-stopped
-    networks: [dokploy-network]
+    # dokploy-network for the frontend's proxy, private for the database and Redis.
+    networks: [dokploy-network, private]
 
   worker:
     build:
@@ -155,8 +175,8 @@ services:
     command: ["python", "-m", "app.worker"]
     environment:
       ENVIRONMENT: production
-      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-docconnect}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-docconnect}"
-      REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379/0"
+      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-docconnect}:${POSTGRES_PASSWORD}@docconnect-postgres:5432/${POSTGRES_DB:-docconnect}"
+      REDIS_URL: "redis://:${REDIS_PASSWORD}@docconnect-redis:6379/0"
       # Must match the backend: the worker signs EMR webhooks with it.
       JWT_SECRET: "${JWT_SECRET}"
       CORS_ORIGINS: "${PUBLIC_URL}"
@@ -185,7 +205,8 @@ services:
       backend:
         condition: service_healthy
     restart: unless-stopped
-    networks: [dokploy-network]
+    # Needs the database, Redis and outbound internet (EMR, Sentry) -- not Traefik.
+    networks: [private]
 
   frontend:
     build:
@@ -219,15 +240,49 @@ services:
     restart: unless-stopped
     networks: [dokploy-network]
 
+  # Nightly pg_dump of the database into the `backups` volume (SEC-03). Same image as
+  # the database, so pg_dump always matches the server version. A dump right now, before
+  # a risky deploy:   docker compose exec db-backup sh /db/backup.sh now
+  # The volume is on the same server as the database -- see "Backups" in
+  # backend/db/README.md for restoring, and for copying them off the server.
+  db-backup:
+    image: postgis/postgis:16-3.4
+    entrypoint: ["sh", "/db/backup.sh"]
+    environment:
+      PGHOST: docconnect-postgres
+      PGUSER: "${POSTGRES_USER:-docconnect}"
+      PGPASSWORD: "${POSTGRES_PASSWORD}"
+      PGDATABASE: "${POSTGRES_DB:-docconnect}"
+      TZ: "${TIMEZONE:-Asia/Kolkata}"
+      BACKUP_AT: "${BACKUP_AT:-02:30}"
+      BACKUP_KEEP_DAYS: "${BACKUP_KEEP_DAYS:-14}"
+    volumes:
+      - backups:/backups
+      - ./backend/db:/db:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    networks: [private]
+
 volumes:
   pgdata:
   redisdata:
   # Doctor verification documents. Durable across redeploys on Dokploy, which is what
   # makes UPLOADS_PERSISTENT=true true. Back it up, or move to S3.
   uploads:
+  # Nightly database dumps from db-backup. Same server as pgdata, so copy it elsewhere.
+  backups:
 
 networks:
   # Created by Dokploy itself. `external: true` means compose joins it rather than
   # trying to create it.
   dokploy-network:
     external: true
+  # This project's own network (SEC-06). Compose names it <project>_private, so it is
+  # unique to this deployment even when two copies of DocConnect share a server.
+  # The database and Redis are reached through aliases defined only here --
+  # docconnect-postgres and docconnect-redis -- rather than their service names, because
+  # the backend sits on dokploy-network too: if another app on that shared network had a
+  # service called `postgres`, plain `postgres` could resolve to it.
+  private: {}

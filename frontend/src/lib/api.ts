@@ -1,13 +1,32 @@
 export class ApiError extends Error {
-  constructor(public status: number, message: string) {
+  /**
+   * `code` is set when the backend answers with a structured detail, such as
+   * `{ code: "mfa_enrolment_required", message: "..." }`, so callers can branch on a
+   * stable identifier while users still see the sentence.
+   */
+  constructor(public status: number, message: string, public code?: string) {
     super(message);
   }
+}
+
+/** The machine-readable code from a structured `detail`, if there is one. */
+function codeFrom(body: unknown): string | undefined {
+  if (body && typeof body === "object" && "detail" in body) {
+    const d = (body as { detail: unknown }).detail;
+    if (d && typeof d === "object" && !Array.isArray(d) && typeof (d as { code?: unknown }).code === "string") {
+      return (d as { code: string }).code;
+    }
+  }
+  return undefined;
 }
 
 function messageFrom(body: unknown, fallback: string): string {
   if (body && typeof body === "object" && "detail" in body) {
     const d = (body as { detail: unknown }).detail;
     if (typeof d === "string") return d;
+    if (d && typeof d === "object" && !Array.isArray(d) && typeof (d as { message?: unknown }).message === "string") {
+      return (d as { message: string }).message;
+    }
     if (Array.isArray(d) && d[0]?.msg) {
       const loc = Array.isArray(d[0].loc) ? d[0].loc.at(-1) : "";
       return `${loc ? `${loc}: ` : ""}${String(d[0].msg).replace(/^Value error, /, "")}`;
@@ -26,7 +45,7 @@ export async function api<T>(path: string, init: RequestInit & { json?: unknown 
   });
   const text = await res.text();
   const body = text ? JSON.parse(text) : null;
-  if (!res.ok) throw new ApiError(res.status, messageFrom(body, `Something went wrong (${res.status})`));
+  if (!res.ok) throw new ApiError(res.status, messageFrom(body, `Something went wrong (${res.status})`), codeFrom(body));
   return body as T;
 }
 

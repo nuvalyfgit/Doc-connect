@@ -191,6 +191,14 @@ async def main() -> None:
 
     configure_logging()
     init_sentry()
+    # The same production gate the API runs at import (SEC-08). It was API-only, which
+    # was safe only while both read one environment: the worker is the process that
+    # actually signs EMR webhooks and talks to the database on a timer, so a setting
+    # that diverged on its service alone would have gone unchecked. After logging is
+    # configured so the refusal is logged; before any job starts so nothing runs.
+    from app.startup_checks import check_production_config
+
+    check_production_config(settings)
     _install_signal_handlers(asyncio.get_running_loop())
 
     log.info(

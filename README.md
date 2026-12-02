@@ -158,8 +158,8 @@ Browser ──► Next.js (Vercel) ──/api/*──► FastAPI (Render) ──
 docconnect/
 ├── backend/                       FastAPI · SQLAlchemy 2 (async) · Alembic · slot engine
 │   ├── app/                       routers · services · models
-│   ├── migrations/                8 revisions, the schema's only source of truth
-│   └── tests/                     134 tests
+│   ├── db/                        migrations · extensions · deploy.sh (see its README)
+│   └── tests/                     182 tests
 ├── frontend/                      Next.js 15 · TypeScript · Tailwind 4 · TanStack Query
 │   └── src/                       app/ (routes) · components/ · lib/ (+ 64 tests)
 ├── docs/
@@ -167,7 +167,6 @@ docconnect/
 │   ├── design/                    Practo teardown · system design · tech stack · roadmap
 │   ├── ops/                       runbook.md
 │   └── screenshots/               + the user manual (PDF)
-├── docker/postgres/init/          pg_trgm · unaccent · postgis on first boot
 ├── scripts/                       repo guards used by CI and pre-commit
 ├── .github/workflows/             ci.yml (pull requests) · deploy.yml (push → Dokploy)
 ├── docker-compose.yml             local development, hot reload

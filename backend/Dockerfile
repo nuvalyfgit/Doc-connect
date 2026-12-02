@@ -8,7 +8,14 @@ FROM python:3.11-slim AS base
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    # Everything the database needs lives in db/ (see db/README.md), including
+    # alembic.ini -- so a bare `alembic upgrade head` would not find its config.
+    # Alembic's CLI reads ALEMBIC_CONFIG as the default for `-c`, which keeps every
+    # call site working unchanged: compose commands, the npm scripts, a shell in the
+    # container. The two workflows that run Alembic on the GitHub runner instead of in
+    # this image set the same variable themselves.
+    ALEMBIC_CONFIG=db/alembic.ini
 
 WORKDIR /app
 

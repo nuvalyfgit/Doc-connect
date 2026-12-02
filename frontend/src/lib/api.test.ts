@@ -115,6 +115,26 @@ describe("api", () => {
     expect(err).toBeInstanceOf(ApiError);
     expect(err.status).toBe(401);
   });
+
+  it("reads a structured detail: the sentence for people, the code for the caller", async () => {
+    // How the backend says an administrator must finish setting up MFA (SEC-01). Before
+    // ApiError carried a code this surfaced as "Something went wrong (403)".
+    mockFetch(
+      { detail: { code: "mfa_enrolment_required", message: "Set up your authenticator app to continue." } },
+      { status: 403 },
+    );
+    const err = (await api("/api/admin/patients").catch((e) => e)) as ApiError;
+    expect(err.status).toBe(403);
+    expect(err.code).toBe("mfa_enrolment_required");
+    expect(err.message).toBe("Set up your authenticator app to continue.");
+  });
+
+  it("leaves code undefined for an ordinary string detail", async () => {
+    mockFetch({ detail: "Please sign in" }, { status: 401 });
+    const err = (await api("/api/x").catch((e) => e)) as ApiError;
+    expect(err.code).toBeUndefined();
+    expect(err.message).toBe("Please sign in");
+  });
 });
 
 describe("verb helpers", () => {

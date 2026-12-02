@@ -76,11 +76,14 @@ npm run lint         # ruff + eslint
 npm run typecheck    # mypy + tsc
 npm run format       # ruff format + eslint --fix
 
-npm run migrate      # alembic upgrade head
-npm run migrate:new -- "add a thing"   # autogenerate a revision
+npm run db:deploy    # exactly what a deploy runs: migrate, then ensure an admin exists
+npm run migrate      # alembic upgrade head on its own
+npm run migrate:new -- "add a thing"   # autogenerate a revision into backend/db/migrations
+npm run migrate:check # do the models and the migrations still agree?
 npm run db           # psql shell
 
-npm run admin:create -- --email you@example.com --name "Your Name"
+npm run admin:ensure # create the platform admin only if there is none (idempotent)
+npm run admin:create -- --email you@example.com --name "Your Name"   # add one on purpose
 
 npm run verify       # every check CI runs, reporting each one
 npm run check        # the same, chained, stopping at the first failure
@@ -213,7 +216,7 @@ at all.
 ## Notes
 
 - **Postgres extensions** `pg_trgm`, `unaccent` and `postgis` are created on first init by
-  `docker/postgres/init/01-extensions.sql`, ready for tasks `P2-02` and `P3-11`.
+  `backend/db/init/01-extensions.sql`, ready for tasks `P2-02` and `P3-11`.
 - **Redis is running but unused by the app** — it's there for tasks `P1-13` (arq workers)
   and `P2-16` (slot holds).
 - **Backend prod runs one worker on purpose.** The outbox and reminder loops live in the

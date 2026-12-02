@@ -16,7 +16,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import selectinload
 
 from app.config import get_settings
-from app.deps import DB, _current_doctor_user
+from app.deps import DB, _current_doctor_user, optional_user, require_second_factor
 from app.models import (
     Appointment,
     Clinic,
@@ -701,9 +701,61 @@ async def confirm_decide(token: str, body: dict, db: DB):
     return {"status": w.confirm_status}
 
 
+async def _may_open(doc: DoctorDocument, request: Request, response: Response, db: DB) -> bool:
+    """Whether the person behind this request may open `doc` (SEC-04).
+
+    Mirrors exactly who is handed these links in the first place, so no legitimate
+    viewer loses access:
+
+    * a platform admin -- any doctor (doctor review, admin.list_doctors);
+    * a clinic admin -- doctors who practise at their clinic, the same scoping
+      admin.list_doctors applies before it ever shows them a link;
+    * the doctor the document belongs to (their own onboarding screen).
+
+    An administrator still confined to MFA enrolment counts as nobody here, the same as
+    on every other admin route.
+    """
+    admin = await optional_user("admin", request, response, db)
+    if admin is not None:
+        try:
+            require_second_factor(admin)
+        except HTTPException:
+            admin = None
+    if admin is not None:
+        if admin.role == Role.super_admin:
+            return True
+        if admin.role == Role.clinic_admin and admin.clinic_id:
+            at_clinic = await db.scalar(
+                select(Practice.id)
+                .where(Practice.doctor_id == doc.doctor_id, Practice.clinic_id == admin.clinic_id)
+                .limit(1)
+            )
+            if at_clinic:
+                return True
+
+    doctor_user = await optional_user("doctor", request, response, db)
+    if doctor_user is not None:
+        own = await db.scalar(select(Doctor.id).where(Doctor.user_id == doctor_user.id))
+        if own == doc.doctor_id:
+            return True
+    return False
+
+
 @router.get("/files/{doc_id}")
-async def get_file(doc_id: int, exp: int, sig: str, db: DB):
-    """Private documents, only through a short-lived signed link.
+async def get_file(doc_id: int, exp: int, sig: str, request: Request, response: Response, db: DB):
+    """Private documents, through a short-lived signed link AND, for anything but a
+    profile photo, the right person signed in.
+
+    The link used to be the whole credential. It is signed with JWT_SECRET, so anyone
+    holding that one value could mint a link for every sequential doc_id and download
+    every doctor's government ID and registration certificates without an account
+    (SEC-04). A leaked secret no longer gets them anywhere: signing in still needs a
+    live server-side session, which the secret cannot produce. The signature stays,
+    so a link cannot be shared beyond its 15 minutes even between signed-in staff.
+
+    These links are opened from our own pages (an <a> or <img> on the same origin), so
+    the browser sends the session cookie with them and nothing changes for the people
+    who use them.
 
     With object storage the request is redirected to an equally short-lived presigned
     URL so the bytes never travel through this process (task P0-12). On local disk the
@@ -714,6 +766,9 @@ async def get_file(doc_id: int, exp: int, sig: str, db: DB):
     doc = await db.get(DoctorDocument, doc_id)
     if not doc:
         raise HTTPException(404, "File not found")
+    if doc.kind not in v.LINK_ONLY_KINDS and not await _may_open(doc, request, response, db):
+        # 403 rather than 404: the signature already proved this link was issued.
+        raise HTTPException(403, "Sign in to open this document")
 
     private = {"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"}
 

@@ -14,7 +14,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import selectinload
 
 from app.config import get_settings
-from app.deps import DB, AdminUser
+from app.deps import DB, AdminUser, AdminUserEnrolling
 from app.loaders import APPT_OPTS, DOCTOR_OPTS
 from app.models import (
     Appointment,
@@ -67,9 +67,18 @@ def _scope_appointments(stmt, u: User):
 
 
 @router.get("/me")
-async def admin_me(user: AdminUser, db: DB):
+async def admin_me(user: AdminUserEnrolling, db: DB):
+    """Reachable before MFA enrolment is finished, so the dashboard knows who is signed
+    in and can send them to the setup screen rather than to a wall of 403s."""
+    from app.services import mfa
+
     clinic = await db.get(Clinic, user.clinic_id) if user.clinic_id else None
-    return {"user": user_out(user), "clinic": clinic_out(clinic), "is_super": _is_super(user)}
+    return {
+        "user": user_out(user),
+        "clinic": clinic_out(clinic),
+        "is_super": _is_super(user),
+        "mfa": {"required": mfa.required_for(user), "enrolled": mfa.is_enrolled(user)},
+    }
 
 
 @router.get("/overview")
@@ -714,7 +723,7 @@ class MfaEnrolIn(BaseModel):
 
 
 @router.get("/mfa")
-async def mfa_status(user: AdminUser, db: DB):
+async def mfa_status(user: AdminUserEnrolling, db: DB):
     from app.services import mfa
 
     return {
@@ -725,7 +734,7 @@ async def mfa_status(user: AdminUser, db: DB):
 
 
 @router.post("/mfa/start")
-async def mfa_start(user: AdminUser, db: DB):
+async def mfa_start(user: AdminUserEnrolling, db: DB):
     """Hand back a fresh secret and its otpauth:// URI for the authenticator app.
 
     The secret is stored but stays inactive until /mfa/confirm proves the operator can
@@ -745,7 +754,7 @@ async def mfa_start(user: AdminUser, db: DB):
 
 
 @router.post("/mfa/confirm")
-async def mfa_confirm(body: MfaEnrolIn, user: AdminUser, db: DB):
+async def mfa_confirm(body: MfaEnrolIn, user: AdminUserEnrolling, db: DB):
     """Activate the second factor and issue recovery codes.
 
     The codes are shown exactly once; only their hashes are kept.

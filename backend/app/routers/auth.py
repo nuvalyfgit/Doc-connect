@@ -104,22 +104,24 @@ async def login(portal: Portal, body: LoginIn, request: Request, response: Respo
     # password doesn't count against the user.
     await ratelimit.reset(key)
 
-    # Second factor for administrators (task P0-28). The password alone must not open
-    # the admin portal, so this returns a short-lived challenge instead of a session.
-    if mfa.required_for(user):
-        if not mfa.is_enrolled(user):
-            # Not enrolled yet: let them in, but the admin router will hold them to
-            # enrolling before anything else. Refusing outright would lock out an
-            # existing deployment the moment this shipped.
-            await audit(db, user.id, "auth.login_without_mfa", "user", user.id, {"portal": portal})
-            await db.commit()
-            await start_session(db, user, portal, request, response)
-            return {"user": user_out(user), "mfa_enrolment_required": True}
+    # Second factor (task P0-28). Whoever has set one up uses it, whatever the policy:
+    # ADMIN_MFA_REQUIRED decides who MUST enrol, not whose enrolment is honoured. This
+    # used to sit inside `if required_for(user)`, so an administrator who had enrolled
+    # skipped their second factor entirely whenever the flag was off.
+    if mfa.is_enrolled(user):
         await db.commit()
         return {
             "mfa_required": True,
             "mfa_token": create_mfa_challenge_token(user.id, portal),
         }
+    if mfa.required_for(user):
+        # Not enrolled yet: a session, but deps.require_second_factor confines it to the
+        # enrolment screens until setup is finished (SEC-01). Refusing outright would
+        # lock out the first administrator of a deployment that predates MFA.
+        await audit(db, user.id, "auth.login_without_mfa", "user", user.id, {"portal": portal})
+        await db.commit()
+        await start_session(db, user, portal, request, response)
+        return {"user": user_out(user), "mfa_enrolment_required": True}
 
     await start_session(db, user, portal, request, response)
     return {"user": user_out(user)}

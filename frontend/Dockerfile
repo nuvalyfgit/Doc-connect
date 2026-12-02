@@ -1,7 +1,10 @@
 # syntax=docker/dockerfile:1
 
-# Node 20: tailwind is pinned to 4.1.x in package.json because 4.3 needs Node 20.19+.
-FROM node:20-alpine AS deps
+# Node 22 (active LTS). Node 20 reached end-of-life in April 2026 and receives no more
+# security fixes (SEC-05). Change this together with NODE_VERSION in both
+# .github/workflows files -- split across commits they drift, and CI then passes
+# against a runtime this image does not use. Tailwind's 4.x line needs Node >= 20.19.
+FROM node:22-alpine AS deps
 
 WORKDIR /app
 COPY package.json package-lock.json* ./
@@ -10,7 +13,7 @@ COPY package.json package-lock.json* ./
 RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
 
 # ---------------------------------------------------------------- dev
-FROM node:20-alpine AS dev
+FROM node:22-alpine AS dev
 
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
@@ -22,7 +25,7 @@ EXPOSE 3000
 CMD ["npm", "run", "dev"]
 
 # ---------------------------------------------------------------- builder
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS builder
 
 WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
@@ -47,7 +50,7 @@ COPY . .
 RUN npm run build
 
 # ---------------------------------------------------------------- prod
-FROM node:20-alpine AS prod
+FROM node:22-alpine AS prod
 
 WORKDIR /app
 ENV NODE_ENV=production \

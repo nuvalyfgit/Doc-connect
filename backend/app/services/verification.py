@@ -160,19 +160,41 @@ async def save_upload(
     return doc
 
 
+# How long a document link stays valid. Enforced when a link is CHECKED, not just when
+# one is made: before SEC-04 the server accepted any future `exp`, so a forged link
+# could be valid until 2100.
+LINK_MINUTES = 15
+# Allowance for clock drift between the process that made the link and the one checking.
+_LINK_SKEW_SECONDS = 60
+
+# Document kinds a signed link alone may open, with nobody signed in.
+#
+# Only the profile photo, and only because of one legitimate caller: the workplace
+# confirmation page (/confirm/{token}) shows it to a clinic receptionist, who has no
+# account, so they can recognise the doctor they are vouching for. Everything else --
+# government ID, registration and degree certificates, facility documents -- also
+# needs the right person signed in (routers/onboarding.py:get_file). A photo is the
+# least sensitive thing a doctor uploads, and it is already shown to people outside
+# the platform by design.
+LINK_ONLY_KINDS = frozenset({"photo"})
+
+
 def _sig(doc_id: int, exp: int) -> str:
     return hmac.new(
         settings.jwt_secret.encode(), f"file:{doc_id}:{exp}".encode(), hashlib.sha256
     ).hexdigest()[:32]
 
 
-def signed_url(doc: DoctorDocument, minutes: int = 15) -> str:
-    exp = int(time.time()) + minutes * 60
+def signed_url(doc: DoctorDocument, minutes: int = LINK_MINUTES) -> str:
+    exp = int(time.time()) + min(minutes, LINK_MINUTES) * 60
     return f"/api/files/{doc.id}?exp={exp}&sig={_sig(doc.id, exp)}"
 
 
 def check_signature(doc_id: int, exp: int, sig: str) -> bool:
-    return exp > time.time() and hmac.compare_digest(sig, _sig(doc_id, exp))
+    now = time.time()
+    if not now < exp <= now + LINK_MINUTES * 60 + _LINK_SKEW_SECONDS:
+        return False
+    return hmac.compare_digest(sig, _sig(doc_id, exp))
 
 
 def file_path(doc: DoctorDocument) -> Path:
