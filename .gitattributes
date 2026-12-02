@@ -1,0 +1,5 @@
+# Shell scripts run inside Linux containers, from a bind mount on a developer's machine as
+# well as in production. Git on Windows defaults to core.autocrlf=true and would check
+# them out with CRLF line endings, and `sh` then fails on the first line
+# (`set: Illegal option -`), taking the dev backend down at start-up. Always LF.
+*.sh text eol=lf
