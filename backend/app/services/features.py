@@ -40,8 +40,11 @@ REGISTRY: tuple[Flag, ...] = (
     Flag(
         "whatsapp", "Send confirmations, reminders and queue updates on WhatsApp.", "Meta WhatsApp Cloud API"
     ),
-    Flag("sms", "Send OTPs and reminders by SMS.", "MSG91 + DLT-registered templates"),
-    Flag("email", "Send transactional email, including address verification.", "Resend or SES"),
+    # Mobile sign-in codes. Until a provider is wired in, nothing is sent: production
+    # refuses to start with this on (startup_checks), and the /otp/* routes answer 503.
+    Flag("sms", "Mobile sign-in codes and reminders by SMS.", "MSG91 + DLT-registered templates"),
+    # Sign-up codes are NOT behind this flag: they are always on and need only SMTP_*.
+    Flag("email", "Booking confirmations and reminders by email (not built yet).", "SMTP_* settings"),
     Flag("video_consults", "Offer video consultations to patients.", "100ms keys (otherwise test mode)"),
     Flag("waitlist", "Offer a freed slot to the waitlist."),
     Flag("doctor_self_serve_onboarding", "Doctors can sign themselves up without an invite."),

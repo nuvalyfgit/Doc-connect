@@ -4,8 +4,7 @@ import { PatientLoginSwitch } from "@/components/doctor/otp-login";
 
 export const metadata = { title: "Sign in" };
 
-export default async function PatientLogin({ searchParams }: { searchParams: Promise<{ next?: string }> }) {
-  const { next } = await searchParams;
+export default function PatientLogin() {
   return (
     <AuthFrame
       aside={
@@ -16,7 +15,7 @@ export default async function PatientLogin({ searchParams }: { searchParams: Pro
       }
     >
       <Suspense>
-        <PatientLoginSwitch next={next} />
+        <PatientLoginSwitch />
       </Suspense>
     </AuthFrame>
   );

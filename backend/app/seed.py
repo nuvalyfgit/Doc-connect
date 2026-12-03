@@ -783,6 +783,17 @@ async def seed() -> None:
                 reason="BP readings high for a week (for Dad)",
             )
         )
+        # Demo addresses (@docconnect.dev, @example.com) cannot receive mail, and every
+        # patient and doctor must have a proved address to sign in. The seeder only runs
+        # in throwaway environments, so it vouches for its own demo accounts; the
+        # placeholder addresses of mobile-number accounts (.invalid) stay unproved.
+        from sqlalchemy import update
+
+        await db.execute(
+            update(User)
+            .where(User.email_verified_at.is_(None), ~User.email.endswith(".invalid"))
+            .values(email_verified_at=now)
+        )
         await db.commit()
 
     print("Seeded. Demo accounts are listed at the top of app/seed.py.")

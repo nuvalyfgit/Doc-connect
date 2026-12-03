@@ -40,6 +40,17 @@ Accounts, all with password `Demo@1234`:
 
 Also worth a look: `/tv/1`, `/checkin/1`, `/poster/1`, `/dr/kavya-rao`.
 
+New sign-ups prove their email with a 6-digit code before the account exists. Locally,
+with no `SMTP_*` in `.env`, the code is shown on the sign-up screen ("Test mode") instead
+of being emailed. Fill in the Email section of `.env` and restart the backend
+(`docker compose up -d backend`) to send real email, then check it with:
+
+```bash
+npm run email:test -- you@example.com
+```
+
+Mobile-number sign-in is switched off until an SMS provider is set up.
+
 The demo doctor's live queue runs 8 AM – 10 PM India time and is built around the day it
 was seeded, so re-seed to get a full queue "today".
 

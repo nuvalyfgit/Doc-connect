@@ -49,8 +49,8 @@ file: a password in two places is a password that will eventually disagree with 
 cp .env.example .env
 ```
 
-Then work through it top to bottom. Only the first two sections need thought; the rest
-have working defaults.
+Then work through it top to bottom. Only the first three sections need thought; the
+rest have working defaults.
 
 ### Step 1 — your domain (2 values)
 
@@ -108,7 +108,48 @@ Three things worth knowing before you move on:
   variable, so it would be mangled. Hex output from the commands above never contains
   one.
 
-### Step 3 — database and cache names (leave as they are)
+### Step 3 — email (required, or nobody can sign up)
+
+```ini
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=465
+SMTP_SECURE=true
+SMTP_USER=yourname@gmail.com
+SMTP_PASSWORD=abcdefghijklmnop
+SMTP_FROM=NuvaLyf <yourname@gmail.com>
+```
+
+A new patient or doctor gets a 6-digit code by email and their account is created only
+when they enter it, so **sign-up does not work until these are set.** The backend still
+starts without them (refusing to boot would take sign-in down for everyone), but it logs
+an error, `/api/ready` shows `"email": "not configured"`, and the sign-up form tells
+people that email isn't set up. Existing accounts with a proved address sign in with
+their password as usual; administrators are not affected at all.
+
+For Gmail:
+
+- **`SMTP_PASSWORD` is an App Password, not the account password.** Turn on 2-Step
+  Verification on the Google account, then create one at
+  <https://myaccount.google.com/apppasswords>. Google shows it as four groups of four
+  letters; paste it **without the spaces**. With the normal password Gmail refuses with
+  `534 Application-specific password required`.
+- **`SMTP_FROM` must be the same Gmail address** (or an alias verified under Gmail's
+  *Send mail as*). Anything else is rewritten by Gmail or lands in spam.
+- **A personal Gmail account sends about 500 emails a day.** Fine for launch and
+  testing. Before real volume, move to a transactional provider (Amazon SES, Brevo,
+  Postmark, Zoho ZeptoMail): the same six settings, with a From address on your domain.
+
+`SMTP_SECURE=true` is TLS from the first byte (port 465); `false` is STARTTLS (port
+587). Mail is never sent unencrypted. After deploying, send yourself one test message
+from Dokploy's terminal for the backend container:
+
+```bash
+python -m app.services.mailer you@example.com
+```
+
+It prints `Sent.` or the server's reason for refusing, never the password.
+
+### Step 4 — database and cache names (leave as they are)
 
 ```ini
 POSTGRES_USER=docconnect
@@ -117,7 +158,7 @@ POSTGRES_DB=docconnect
 
 Only change these before the first deploy, for the same volume reason as the password.
 
-### Step 4 — document storage (leave as it is)
+### Step 5 — document storage (leave as it is)
 
 ```ini
 UPLOADS_PERSISTENT=true
@@ -134,7 +175,7 @@ the better long-term answer — set `S3_BUCKET`, `S3_REGION`, `AWS_ACCESS_KEY_ID
 `AWS_SECRET_ACCESS_KEY` and the volume is ignored — but it is not needed to launch, so
 those lines are not in `.env.example`.
 
-### Step 5 — platform behaviour (defaults are fine)
+### Step 6 — platform behaviour (defaults are fine)
 
 ```ini
 TIMEZONE=Asia/Kolkata
@@ -156,9 +197,11 @@ provider configured. Add it once video is set up:
 [integrations.md](integrations.md#1-video-consults).
 
 Do **not** add `payments`, `whatsapp`, `sms` or `email`: they are not implemented yet,
-and listing one would expose endpoints that cannot work.
+and listing one would expose endpoints that cannot work. (`sms` is the mobile sign-in
+code, and production refuses to start with it on until an SMS provider is set up.
+Sign-up codes by email are not a flag: they are always on, and need only Step 3.)
 
-### Step 6 — error tracking (optional, recommended)
+### Step 7 — error tracking (optional, recommended)
 
 ```ini
 SENTRY_DSN=
@@ -174,7 +217,7 @@ something that changes per deploy. It is not in `.env.example` because nothing c
 it in for you: the deploy is a webhook that tells Dokploy to pull and rebuild, so GitHub
 Actions never touches the running service's environment. Sentry works fine without it.
 
-### Step 7 — video consults (optional, later)
+### Step 8 — video consults (optional, later)
 
 ```ini
 HMS_ACCESS_KEY=
@@ -205,7 +248,7 @@ in until that endpoint exists.
 
 ```bash
 # Every required value present, and no leftover placeholder?
-grep -E '^(PUBLIC_URL|JWT_SECRET|POSTGRES_PASSWORD|REDIS_PASSWORD)=' .env
+grep -E '^(PUBLIC_URL|JWT_SECRET|POSTGRES_PASSWORD|REDIS_PASSWORD|SMTP_HOST|SMTP_FROM)=' .env
 
 # Does Compose resolve it without complaint?
 docker compose -f docker-compose.dokploy.yml config >/dev/null && echo OK
@@ -344,7 +387,7 @@ Verify:
 
 ```bash
 curl https://your-domain.com/api/ready
-# {"ok":true,"checks":{"database":"ok","redis":"ok"}}
+# {"ok":true,"checks":{"database":"ok","redis":"ok","email":"configured"}}
 ```
 
 ---
@@ -469,7 +512,8 @@ so a restore gives you rows referencing objects; the two have to cover the same 
   checking `docs/ops/production-readiness.md`, since the comment there explains what
   is safe.
 - **Features are off unless listed** in `ENABLED_FEATURES`. Payments, WhatsApp, SMS and
-  email are not implemented yet; video falls back to a built-in test mode when the 100ms
+  email notifications are not implemented yet (email *sign-up codes* are, and need only
+  the `SMTP_*` settings); video falls back to a built-in test mode when the 100ms
   keys are absent, which is quieter than an error — so check it if you intend real video.
 - **This is not yet ready for real patient data.** `docs/ops/production-readiness.md`
   tracks what remains; the compliance phase (DPDP erasure, the Telemedicine prescription

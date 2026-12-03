@@ -146,17 +146,21 @@ async def reminder_worker() -> None:
 
 
 async def session_cleanup_worker() -> None:
-    """Drop long-expired session rows once a day (housekeeping for task P0-14)."""
-    from app.services import sessions
+    """Once a day: drop long-expired session rows (P0-14), and email verification codes
+    more than a day old -- a pending sign-up's row holds a password hash."""
+    from app.services import email_codes, sessions
 
     while not _shutdown.is_set():
         try:
             async with _advisory_lock(REMINDER_LOCK_KEY + 1) as got, SessionLocal() as db:
                 if got:
                     removed = await sessions.purge_expired(db)
+                    codes = await email_codes.purge_old(db)
                     await db.commit()
                     if removed:
                         log.info("purged %s expired session row(s)", removed)
+                    if codes:
+                        log.info("purged %s old email verification code(s)", codes)
         except asyncio.CancelledError:
             raise
         except Exception:

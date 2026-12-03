@@ -322,8 +322,8 @@ them** — listing one exposes endpoints that cannot work:
 | `payments` | Razorpay integration + KYC |
 | `no_show_deposits` | payments first |
 | `whatsapp` | Meta WhatsApp Cloud API + template approval |
-| `sms` | MSG91 + DLT-registered templates (weeks of telco lead time) |
-| `email` | Resend or SES |
+| `sms` | MSG91 + DLT-registered templates (weeks of telco lead time). Mobile sign-in is off until then |
+| `email` | Booking confirmations and reminders by email. (Sign-up codes by email already work, without this flag: see the Email section of `.env.example`) |
 
 Tracked as P3-01 … P3-07 in
 `docs/ops/production-readiness.md`. Notifications currently go to

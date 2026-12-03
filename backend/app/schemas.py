@@ -146,6 +146,18 @@ class MfaVerifyIn(BaseModel):
     code: str = Field(min_length=6, max_length=20)
 
 
+class EmailCodeVerifyIn(BaseModel):
+    """Finishes a sign-up, or an unverified sign-in, with the code that was emailed.
+    The token came back from the step that sent the code; only that page holds it."""
+
+    verification_token: str = Field(min_length=20, max_length=200)
+    code: str = Field(min_length=6, max_length=12)
+
+
+class EmailCodeResendIn(BaseModel):
+    verification_token: str = Field(min_length=20, max_length=200)
+
+
 class OtpRequestIn(BaseModel):
     phone: str = Field(min_length=1, max_length=20)
 

@@ -85,11 +85,16 @@ class FacilityIn(BaseModel):
 
 @router.post("/auth/doctor/otp/request")
 async def otp_request(body: OtpRequestIn, db: DB):
+    # Off until an SMS provider exists: no text was ever sent, and this join creates a
+    # doctor with no email at all, which would get round the rule that every doctor's
+    # address is proved first. Doctors join with email at /api/auth/doctor/join.
+    features.require("sms")
     return await otp.send_code(db, otp.normalise_phone(body.phone), "doctor_login")
 
 
 @router.post("/auth/doctor/otp/verify")
 async def otp_verify(body: OtpVerifyIn, request: Request, response: Response, db: DB):
+    features.require("sms")  # see otp_request
     phone = otp.normalise_phone(body.phone)
     await otp.check_code(db, phone, body.code)
     user = await otp.user_by_phone(db, phone)
@@ -384,6 +389,11 @@ async def save_identity(body: IdentityIn, user: DoctorUser, db: DB):
             raise HTTPException(422, "Enter a valid email address")
         if await db.scalar(select(User.id).where(func.lower(User.email) == email, User.id != user.id)):
             raise HTTPException(409, "This email is already used by another account")
+        if email != (user.email or "").lower():
+            # A new address is an unproved address. Keeping the old proof would let a
+            # verified account swap in any email unchecked; this way the next sign-in
+            # emails a code to the new one first.
+            user.email_verified_at = None
         user.email = email
     user.full_name = "Dr. " + re.sub(r"^(dr\.?\s+)", "", body.full_name.strip(), flags=re.I)
 

@@ -56,6 +56,7 @@
     "//\u2014 admin \u2014//": "",
     "admin:create": "docker compose exec backend python -m app.create_admin",
     "admin:ensure": "docker compose exec -T backend python -m app.create_admin --ensure",
+    "email:test": "docker compose exec -T backend python -m app.services.mailer",
     "shell:api": "docker compose exec backend bash",
     "shell:frontend": "docker compose exec frontend sh",
     "//\u2014 production (the Dokploy stack, locally) \u2014//": "",

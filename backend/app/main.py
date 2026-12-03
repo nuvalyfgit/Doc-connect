@@ -25,6 +25,16 @@ _sentry_on = init_sentry()
 # deploy instead of quietly serving traffic (task P0-04).
 check_production_config(settings)
 
+# Loud but deliberately NOT fatal. Without SMTP, new sign-ups cannot receive their
+# verification code -- but search, doctor profiles and every verified account still
+# work, and refusing to start would take all of that down (a container that will not
+# start under Dokploy means no site at all). The sign-up screens say why instead.
+if settings.is_protected and not settings.email_configured:
+    log.error(
+        "SMTP is not configured (SMTP_HOST / SMTP_FROM): new patients and doctors cannot "
+        "verify their email, so they cannot sign up. See the Email section of .env.example."
+    )
+
 # Swagger UI loads its own assets, so the strict API policy would break these paths.
 _DOCS_PATHS = ("/docs", "/redoc", "/openapi.json")
 
@@ -55,7 +65,7 @@ async def lifespan(_: FastAPI):
     # administrator with no manual step. Complaining about it on every start would be
     # noise that teaches people to ignore the log. The residual risk (an admin password
     # living in the deployment platform's environment tab) is documented where someone
-    # deciding about it will read it: .env.example section 6 and backend/db/README.md.
+    # deciding about it will read it: .env.example section 7 and backend/db/README.md.
 
     tasks: list[asyncio.Task] = []
     if settings.run_background_jobs:
@@ -201,6 +211,8 @@ async def ready():
 
     client = await _get_redis()
     checks["redis"] = "ok" if client else "not configured"
+    # Reported, never a failure: without it existing users still work (see above).
+    checks["email"] = "configured" if settings.email_configured else "not configured"
 
     ok = checks["database"] == "ok"
     from fastapi.responses import JSONResponse

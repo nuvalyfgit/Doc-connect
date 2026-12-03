@@ -170,6 +170,25 @@ class Settings(BaseSettings):
     emr_webhook_url: str = ""
     emr_webhook_secret: str = ""
 
+    # Outgoing email over SMTP. Sends the code that proves a new account owns its email
+    # address (services/email_codes.py). The credentials are the switch, as for every
+    # integration here: with SMTP_HOST and SMTP_FROM set, codes are emailed.
+    #
+    # Gmail: smtp.gmail.com, port 465, SMTP_SECURE=true, SMTP_USER = the Gmail address,
+    # SMTP_PASSWORD = a 16-character App Password (Google Account -> Security -> App
+    # passwords; needs 2-Step Verification). The normal account password is refused.
+    smtp_host: str = ""
+    smtp_port: int = 465
+    # true: TLS from the first byte (port 465). false: STARTTLS (port 587). Mail is never
+    # sent unencrypted: with false, a server that does not offer STARTTLS is refused.
+    smtp_secure: bool = True
+    smtp_user: str = ""
+    smtp_password: str = ""
+    # The From header, e.g. 'NuvaLyf <you@gmail.com>'. Gmail only sends as the signed-in
+    # address or an alias verified in that account; anything else is rewritten or junked.
+    smtp_from: str = ""
+    smtp_timeout_seconds: float = 15.0
+
     # In-app visit reminders (day before and ~2 hours before), checked every 5 minutes.
     reminders_enabled: bool = True
 
@@ -219,6 +238,11 @@ class Settings(BaseSettings):
     @property
     def env(self) -> str:
         return self.environment.strip().lower()
+
+    @property
+    def email_configured(self) -> bool:
+        """Whether verification codes can actually be emailed."""
+        return bool(self.smtp_host.strip() and self.smtp_from.strip())
 
     @property
     def is_protected(self) -> bool:

@@ -147,6 +147,14 @@ services:
       HMS_ROLE_PATIENT: "${HMS_ROLE_PATIENT:-guest}"
       EMR_WEBHOOK_URL: "${EMR_WEBHOOK_URL:-}"
       EMR_WEBHOOK_SECRET: "${EMR_WEBHOOK_SECRET:-}"
+      # Outgoing email: the code that proves a new account owns its address. See the
+      # Email section of .env.example (Gmail needs an App Password, not the account one).
+      SMTP_HOST: "${SMTP_HOST:-}"
+      SMTP_PORT: "${SMTP_PORT:-465}"
+      SMTP_SECURE: "${SMTP_SECURE:-true}"
+      SMTP_USER: "${SMTP_USER:-}"
+      SMTP_PASSWORD: "${SMTP_PASSWORD:-}"
+      SMTP_FROM: "${SMTP_FROM:-}"
     volumes:
       - uploads:/app/uploads
     expose:

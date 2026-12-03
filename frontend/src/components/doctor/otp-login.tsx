@@ -128,38 +128,43 @@ export function OtpLogin({ title, subtitle, footer, portal = "doctor", dark = tr
   );
 }
 
-/** Doctor sign-in: mobile code by default, email and password for older accounts. */
+/*
+ * Sign-in is email and password for now. Mobile codes come back once an SMS provider
+ * (MSG91, with DLT registration) is wired in: until then the backend refuses the
+ * /otp/* routes (the `sms` feature flag), so OtpLogin above is kept but not shown.
+ * A new account proves its email with an emailed code at sign-up (AuthForm handles it).
+ */
+
+/** Doctor sign-in: email and password. */
 export function DoctorLoginSwitch() {
-  const [withEmail, setWithEmail] = useState(false);
-  const footer = (
-    <div className="space-y-2">
-      <button type="button" onClick={() => setWithEmail((v) => !v)} className="font-semibold text-lime underline-offset-4 hover:underline">
-        {withEmail ? "Sign in with a mobile code instead" : "Sign in with email and password instead"}
-      </button>
-      <div>New to NuvaLyf DocConnect? <PortalLink href="/doctor/join">Join as a doctor</PortalLink></div>
-    </div>
-  );
-  return withEmail ? (
-    <AuthForm dark portal="doctor" mode="login" title={<>Good to see you, doctor.</>} subtitle="Sign in to your queue, schedule and prescriptions." endpoint="/api/auth/doctor/login" footer={footer} />
-  ) : (
-    <OtpLogin title={<>Good to see you, doctor.</>} subtitle="Sign in with the mobile number you registered with." footer={footer} />
+  return (
+    <AuthForm
+      dark
+      portal="doctor"
+      mode="login"
+      title={<>Good to see you, doctor.</>}
+      subtitle="Sign in to your queue, schedule and prescriptions."
+      endpoint="/api/auth/doctor/login"
+      footer={<>New to NuvaLyf DocConnect? <PortalLink href="/doctor/join">Join as a doctor</PortalLink></>}
+    />
   );
 }
 
-/** Patient sign-in: mobile code by default (creates the account on first use), email and password as a fallback. */
-export function PatientLoginSwitch({ next }: { next?: string }) {
-  const [withEmail, setWithEmail] = useState(false);
-  const footer = (
-    <div className="space-y-2">
-      <button type="button" onClick={() => setWithEmail((v) => !v)} className="font-semibold text-brand underline-offset-4 hover:underline">
-        {withEmail ? "Sign in with a mobile code instead" : "Sign in with email and password instead"}
-      </button>
-      <div>Doctor? <PortalLink href="/doctor/login">Doctor sign in</PortalLink></div>
-    </div>
-  );
-  return withEmail ? (
-    <AuthForm portal="patient" mode="login" title={<>Welcome back.</>} subtitle="Sign in to book, track your queue and see your prescriptions." endpoint="/api/auth/patient/login" footer={footer} />
-  ) : (
-    <OtpLogin portal="patient" dark={false} next={next} title={<>Welcome.</>} subtitle="Sign in or create an account with your mobile number. No password needed." footer={footer} />
+/** Patient sign-in: email and password. AuthForm reads `?next=` from the URL itself. */
+export function PatientLoginSwitch() {
+  return (
+    <AuthForm
+      portal="patient"
+      mode="login"
+      title={<>Welcome back.</>}
+      subtitle="Sign in to book, track your queue and see your prescriptions."
+      endpoint="/api/auth/patient/login"
+      footer={
+        <div className="space-y-2">
+          <div>New here? <PortalLink href="/signup">Create an account</PortalLink></div>
+          <div>Doctor? <PortalLink href="/doctor/login">Doctor sign in</PortalLink></div>
+        </div>
+      }
+    />
   );
 }

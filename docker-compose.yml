@@ -118,6 +118,14 @@ services:
       HMS_ROLE_PATIENT: "${HMS_ROLE_PATIENT:-guest}"
       EMR_WEBHOOK_URL: "${EMR_WEBHOOK_URL:-}"
       EMR_WEBHOOK_SECRET: "${EMR_WEBHOOK_SECRET:-}"
+      # Outgoing email: the code that proves a new account owns its address. See the
+      # Email section of .env.example (Gmail needs an App Password, not the account one).
+      SMTP_HOST: "${SMTP_HOST:-}"
+      SMTP_PORT: "${SMTP_PORT:-465}"
+      SMTP_SECURE: "${SMTP_SECURE:-true}"
+      SMTP_USER: "${SMTP_USER:-}"
+      SMTP_PASSWORD: "${SMTP_PASSWORD:-}"
+      SMTP_FROM: "${SMTP_FROM:-}"
       # Shared rate-limit counters (tasks P0-08, P0-29).
       REDIS_URL: "redis://:${REDIS_PASSWORD:-devredis}@redis:6379/0"
     # The same db/deploy.sh production runs, so the two cannot drift: migrations, then

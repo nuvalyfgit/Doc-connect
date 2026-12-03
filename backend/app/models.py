@@ -689,3 +689,39 @@ class PlatformSetting(Base):
     value: Mapped[str] = mapped_column(String(255))
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
     updated_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+
+
+class EmailCode(Base):
+    """A one-time code emailed to prove someone owns an address. Only hashes are stored.
+
+    Nobody reaches the patient or doctor portal with an email address that has not been
+    proved this way, so there are two purposes:
+
+    * `signup` -- the account does NOT exist yet. Everything needed to create it waits
+      in `payload` (the password already hashed) and becomes an account only when the
+      code is entered. Creating the account first and verifying later would let someone
+      register your address with their password while you had not verified yet; you
+      would then verify an account carrying their password.
+    * `login` -- an existing account whose address was never proved; `user_id` says
+      which. A correct password then gets a code instead of a session.
+
+    The person holding the code also holds `token` (only its hash is kept here), so a
+    code is only ever checked against the sign-up or sign-in it was sent for.
+    """
+
+    __tablename__ = "email_codes"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(255), index=True)
+    portal: Mapped[str] = mapped_column(String(10))
+    purpose: Mapped[str] = mapped_column(String(10))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    code_hash: Mapped[str] = mapped_column(String(64))
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    payload: Mapped[dict | None] = mapped_column(JSON)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    sends: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    last_sent_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime)

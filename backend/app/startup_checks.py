@@ -111,6 +111,14 @@ def collect_problems(s: Settings) -> list[str]:
             "compose file sets it. Remove ADMIN_MFA_REQUIRED from this environment."
         )
 
+    if "sms" in s.enabled_feature_list:
+        problems.append(
+            "sms is in ENABLED_FEATURES, but no SMS provider is built into the app yet: mobile "
+            "codes would never arrive, and mobile sign-up would create accounts with no "
+            "verified email, getting round the rule that every address is proved first. "
+            "Remove sms from ENABLED_FEATURES."
+        )
+
     if s.emr_webhook_url and not s.emr_webhook_secret:
         problems.append(
             "EMR_WEBHOOK_URL is set with no EMR_WEBHOOK_SECRET, so patient events would "

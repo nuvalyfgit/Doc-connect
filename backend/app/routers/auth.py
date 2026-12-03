@@ -6,7 +6,16 @@ from sqlalchemy import func, select
 from app.config import get_settings
 from app.deps import DB, PORTAL_ROLES, Portal, _user_for, cookie_name
 from app.models import Doctor, PatientProfile, Role, Specialty, User, VerificationStatus
-from app.schemas import DoctorApplyIn, LoginIn, MfaVerifyIn, OtpRequestIn, OtpVerifyIn, RegisterIn
+from app.schemas import (
+    DoctorApplyIn,
+    EmailCodeResendIn,
+    EmailCodeVerifyIn,
+    LoginIn,
+    MfaVerifyIn,
+    OtpRequestIn,
+    OtpVerifyIn,
+    RegisterIn,
+)
 from app.security import (
     create_access_token,
     create_mfa_challenge_token,
@@ -15,7 +24,17 @@ from app.security import (
     verify_password,
 )
 from app.serializers import user_out
-from app.services import consent, email_verify, mfa, otp, passwords, ratelimit, sessions
+from app.services import (
+    consent,
+    email_codes,
+    email_verify,
+    features,
+    mfa,
+    otp,
+    passwords,
+    ratelimit,
+    sessions,
+)
 from app.services.audit import audit, client_ip
 from app.services.booking import unique_doctor_slug
 from app.services.clock import now_local
@@ -103,6 +122,23 @@ async def login(portal: Portal, body: LoginIn, request: Request, response: Respo
     # Correct password: clear the counter so one mistyped attempt followed by the right
     # password doesn't count against the user.
     await ratelimit.reset(key)
+
+    # Nobody reaches the patient or doctor portal with an unproved email address. New
+    # accounts are proved at sign-up; this catches accounts that predate that rule, and
+    # any whose address changed since. The correct password gets a code instead of a
+    # session -- once; after the code, signing in is the password alone. Administrators
+    # are exempt: they already have a password AND an authenticator app. This sits
+    # BEFORE the second-factor branch so that an authenticator (should a non-admin ever
+    # have one, e.g. an administrator later re-roled) cannot route around it via
+    # /login/mfa, which starts a session without looking at the email.
+    if portal != "admin" and not user.email_verified_at:
+        if user.email.endswith(".invalid"):
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                "This account was created with a mobile number, and mobile sign-in is paused for "
+                "now. Please contact support to add an email address to it.",
+            )
+        return await email_codes.start(db, email=user.email, portal=portal, purpose="login", user_id=user.id)
 
     # Second factor (task P0-28). Whoever has set one up uses it, whatever the policy:
     # ADMIN_MFA_REQUIRED decides who MUST enrol, not whose enrolment is honoured. This
@@ -253,76 +289,202 @@ async def me(portal: Portal, request: Request, response: Response, db: DB):
     return {"user": out}
 
 
-@router.post("/patient/register", status_code=201, dependencies=[Depends(limit("register", 10, 3600))])
-async def register_patient(body: RegisterIn, request: Request, response: Response, db: DB):
+_INVITE_ONLY = (
+    "We're onboarding doctors by invitation at the moment. "
+    "Ask the clinic you work with to add you, or write to us."
+)
+
+
+@router.post("/patient/register", status_code=202, dependencies=[Depends(limit("register", 10, 3600))])
+async def register_patient(body: RegisterIn, db: DB):
+    """Start a patient sign-up: checks the details and emails a code.
+
+    Nothing is created yet -- the account exists only once the code is entered
+    (verify_email_code), so no session is ever handed to an unproved address.
+    """
     if await _email_taken(db, body.email):
-        raise HTTPException(status.HTTP_409_CONFLICT, "An account with this email already exists")
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "An account with this email already exists. Sign in instead."
+        )
     await passwords.validate(body.password)  # task P0-16
+    return await email_codes.start(
+        db,
+        email=body.email,
+        portal="patient",
+        purpose="signup",
+        payload={
+            "kind": "patient",
+            "full_name": body.full_name.strip(),
+            "phone": body.phone,
+            "password_hash": hash_password(body.password),
+        },
+    )
+
+
+@router.post("/doctor/join", status_code=202, dependencies=[Depends(limit("register", 10, 3600))])
+async def join_doctor(body: RegisterIn, db: DB):
+    """Start a doctor sign-up from the Join page: name, email, password, then a code.
+
+    Creates the same account the mobile-number join used to -- a doctor user with no
+    profile yet -- and onboarding (/doctor/onboarding) collects the rest, exactly as
+    before. Gated the same way: with self-serve onboarding off, doctors are invited.
+    """
+    if not features.enabled("doctor_self_serve_onboarding"):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, _INVITE_ONLY)
+    if await _email_taken(db, body.email):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "An account with this email already exists. Sign in instead."
+        )
+    # Doctors hold other people's records, so they get the stricter rule (task P0-16).
+    await passwords.validate(body.password, staff=True)
+    return await email_codes.start(
+        db,
+        email=body.email,
+        portal="doctor",
+        purpose="signup",
+        payload={
+            "kind": "doctor",
+            "full_name": body.full_name.strip(),
+            "phone": body.phone,
+            "password_hash": hash_password(body.password),
+        },
+    )
+
+
+@router.post("/doctor/register", status_code=202, dependencies=[Depends(limit("register", 10, 3600))])
+async def register_doctor(body: DoctorApplyIn, db: DB):
+    """Start a full doctor application in one request (API use; the Join page uses
+    /doctor/join and onboarding). Doctors stay hidden from patients until an admin
+    verifies them. Nothing is created until the emailed code is entered."""
+    if await _email_taken(db, body.email):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "An account with this email already exists. Sign in instead."
+        )
+    if not await db.get(Specialty, body.specialty_id):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Unknown specialty")
+    await passwords.validate(body.password, staff=True)
+    return await email_codes.start(
+        db,
+        email=body.email,
+        portal="doctor",
+        purpose="signup",
+        payload={
+            "kind": "doctor_application",
+            "full_name": body.full_name.strip(),
+            "phone": body.phone,
+            "password_hash": hash_password(body.password),
+            "specialty_id": body.specialty_id,
+            "registration_no": body.registration_no.strip(),
+            "council": body.council,
+            "title": body.title,
+            "experience_years": body.experience_years,
+        },
+    )
+
+
+async def _create_account(db, payload: dict, email: str, portal: str) -> User:
+    """Turn a verified pending sign-up into the account: the same rows the old one-step
+    registration created, with the address marked proved."""
+    if await _email_taken(db, email):
+        # Two sign-ups for one address can both be pending; the first to verify wins.
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "An account with this email already exists. Sign in instead."
+        )
+    kind = payload.get("kind") or ""
+    expected = {"patient": "patient", "doctor": "doctor", "doctor_application": "doctor"}
+    if expected.get(kind) != portal:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, "This verification has finished or expired. Please start again."
+        )
+    if kind == "doctor" and not features.enabled("doctor_self_serve_onboarding"):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, _INVITE_ONLY)
+
     user = User(
-        email=body.email.lower(),
-        phone=body.phone,
-        full_name=body.full_name.strip(),
-        password_hash=hash_password(body.password),
-        role=Role.patient,
+        email=email,
+        phone=payload.get("phone"),
+        full_name=payload["full_name"],
+        password_hash=payload["password_hash"],
+        role=Role.patient if portal == "patient" else Role.doctor,
+        email_verified_at=now_local(),
     )
     db.add(user)
     await db.flush()
-    db.add(PatientProfile(user_id=user.id, name=user.full_name, relation="self"))
-    for purpose in ("care", "notifications"):
-        await consent.grant(db, user.id, purpose)
-    await emit(
-        db,
-        "patient.created",
-        user.id,
-        {"user_id": user.id, "name": user.full_name, "phone": user.phone},
-        user.id,
+
+    if kind == "patient":
+        db.add(PatientProfile(user_id=user.id, name=user.full_name, relation="self"))
+        for purpose in ("care", "notifications"):
+            await consent.grant(db, user.id, purpose)
+        await emit(
+            db,
+            "patient.created",
+            user.id,
+            {"user_id": user.id, "name": user.full_name, "phone": user.phone},
+            user.id,
+        )
+    elif kind == "doctor_application":
+        db.add(
+            Doctor(
+                user_id=user.id,
+                slug=await unique_doctor_slug(db, user.full_name),
+                specialty_id=payload["specialty_id"],
+                registration_no=payload["registration_no"],
+                council=payload["council"],
+                title=payload["title"],
+                experience_years=payload["experience_years"],
+                verification_status=VerificationStatus.pending,
+                languages=["English"],
+            )
+        )
+    return user
+
+
+async def _doctor_next(db, user: User) -> str:
+    """Where a doctor goes after signing in: the dashboard once verified, else onboarding."""
+    doctor = await db.scalar(select(Doctor).where(Doctor.user_id == user.id))
+    return (
+        "/doctor"
+        if doctor and doctor.verification_status == VerificationStatus.verified
+        else "/doctor/onboarding"
     )
+
+
+@router.post("/{portal}/email-code/verify", dependencies=[Depends(limit("email_code_verify", 30, 3600))])
+async def verify_email_code(
+    portal: Portal, body: EmailCodeVerifyIn, request: Request, response: Response, db: DB
+):
+    """Finish a sign-up or an unverified sign-in with the emailed code. The only way an
+    unproved address becomes a session on the patient or doctor portal."""
+    row = await email_codes.verify(db, body.verification_token, body.code, portal)
+    if row.purpose == "signup":
+        user = await _create_account(db, row.payload or {}, row.email, portal)
+    else:
+        found = await db.get(User, row.user_id) if row.user_id else None
+        if (
+            not found
+            or not found.is_active
+            or found.role not in PORTAL_ROLES[portal]
+            or found.email.lower() != row.email
+        ):
+            # Deactivated, re-roled, or the address changed since the code was sent.
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST, "This sign-in can't be finished. Please sign in again."
+            )
+        user = found
+        user.email_verified_at = now_local()
+    row.payload = None  # it held a password hash; its job is done
+    await audit(db, user.id, "email.verified", "user", user.id, {"email": user.email, "purpose": row.purpose})
     await db.commit()
-    await start_session(db, user, "patient", request, response)
-    # Task P0-15. The account works unverified -- blocking a patient from booking over
-    # an unread email would be worse than the risk -- but the address is marked
-    # unverified until they follow the link.
-    dev_link = await email_verify.send(user)
-    out = {"user": user_out(user), "email_verified": False}
-    if dev_link:
-        out["dev_verification_link"] = dev_link
+    await start_session(db, user, portal, request, response)
+    out: dict = {"user": user_out(user)}
+    if portal == "doctor":
+        out["next"] = await _doctor_next(db, user)
     return out
 
 
-@router.post("/doctor/register", status_code=201, dependencies=[Depends(limit("register", 10, 3600))])
-async def register_doctor(body: DoctorApplyIn, request: Request, response: Response, db: DB):
-    """Doctors apply; they stay hidden from patients until an admin verifies them."""
-    if await _email_taken(db, body.email):
-        raise HTTPException(status.HTTP_409_CONFLICT, "An account with this email already exists")
-    if not await db.get(Specialty, body.specialty_id):
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Unknown specialty")
-    # Doctors hold other people's records, so they get the stricter rule (task P0-16).
-    await passwords.validate(body.password, staff=True)
-    user = User(
-        email=body.email.lower(),
-        phone=body.phone,
-        full_name=body.full_name.strip(),
-        password_hash=hash_password(body.password),
-        role=Role.doctor,
-    )
-    db.add(user)
-    await db.flush()
-    db.add(
-        Doctor(
-            user_id=user.id,
-            slug=await unique_doctor_slug(db, user.full_name),
-            specialty_id=body.specialty_id,
-            registration_no=body.registration_no.strip(),
-            council=body.council,
-            title=body.title,
-            experience_years=body.experience_years,
-            verification_status=VerificationStatus.pending,
-            languages=["English"],
-        )
-    )
-    await db.commit()
-    await start_session(db, user, "doctor", request, response)
-    return {"user": user_out(user)}
+@router.post("/{portal}/email-code/resend", dependencies=[Depends(limit("email_code_resend", 10, 3600))])
+async def resend_email_code(portal: Portal, body: EmailCodeResendIn, db: DB):
+    """A fresh code for the same sign-up or sign-in. The previous code stops working."""
+    return await email_codes.resend(db, body.verification_token, portal)
 
 
 # ---------------------------------------------------------------- patient mobile OTP
@@ -330,12 +492,17 @@ async def register_doctor(body: DoctorApplyIn, request: Request, response: Respo
 
 @router.post("/patient/otp/request")
 async def patient_otp_request(body: OtpRequestIn, db: DB):
+    # Off until an SMS provider exists. No text was ever sent -- the screen claimed one
+    # had been -- and this route creates accounts with no email at all, which would get
+    # round the rule that every patient's address is proved first.
+    features.require("sms")
     return await otp.send_code(db, otp.normalise_phone(body.phone), "patient_login")
 
 
 @router.post("/patient/otp/verify")
 async def patient_otp_verify(body: OtpVerifyIn, request: Request, response: Response, db: DB):
     """Signs in, or creates the account on first use. A new number is asked for a name first."""
+    features.require("sms")  # see patient_otp_request
     phone = otp.normalise_phone(body.phone)
     user = await otp.user_by_phone(db, phone)
     if user and user.role != Role.patient:

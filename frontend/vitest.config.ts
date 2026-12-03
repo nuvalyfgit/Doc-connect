@@ -7,6 +7,9 @@ export default defineConfig({
     // Mirrors the "@/*" path alias in tsconfig.json.
     alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) },
   },
+  // tsconfig.json says "jsx": "preserve" because Next.js compiles JSX itself. Tests have
+  // no Next.js, so compile it here, for component tests such as auth-form.test.tsx.
+  oxc: { jsx: { runtime: "automatic" } },
   test: {
     environment: "node",
     include: ["src/**/*.test.ts", "src/**/*.test.tsx"],
