@@ -95,6 +95,7 @@ async def overview(user: AdminUser, db: DB):
          series, the tiles and the drop rate all fall out of the same rows
       2. today's live counts, grouped by status
       3. the doctor and clinic counts
+      4. the doctors still pending, sorted by who they are waiting on (see below)
 
     Only the SQL changed; the response shape is identical.
     """
@@ -168,6 +169,7 @@ async def overview(user: AdminUser, db: DB):
     if not _is_super(user):
         doctor_counts_stmt = doctor_counts_stmt.where(Doctor.id.in_(_clinic_doctor_ids(user.clinic_id)))
     doctor_counts = dict((await db.execute(doctor_counts_stmt)).all())
+    needs_admin, waiting_on_others = await _pending_breakdown(db, user)
 
     return {
         "today": today_total,
@@ -176,7 +178,12 @@ async def overview(user: AdminUser, db: DB):
         + today_rows.get(AppointmentStatus.checked_in, 0),
         "revenue_30d": revenue_30,
         "doctors": doctor_counts.get(VerificationStatus.verified, 0),
-        "pending_verification": doctor_counts.get(VerificationStatus.pending, 0),
+        # Only the doctors in the "To review" tab: the tile says "needs review" and links
+        # there. It used to count every pending doctor, including those waiting on the
+        # doctor (documents asked for) or on the facility's reception (gate III), so the
+        # tile could say 1 while the tab it links to was empty.
+        "pending_verification": needs_admin,
+        "pending_waiting": waiting_on_others,
         "clinics": (await db.scalar(select(func.count(Clinic.id)))) if _is_super(user) else 1,
         "patients": (
             await db.scalar(select(func.count(User.id)).where(User.role == Role.patient))
@@ -193,6 +200,23 @@ async def overview(user: AdminUser, db: DB):
 
 
 QUEUES = ("review", "needs_docs", "appeals", "recheck", "verified", "rejected", "suspended", "onboarding")
+
+
+async def _pending_breakdown(db, user: User) -> tuple[int, int]:
+    """Doctors not yet visible to patients, split into (waiting on an admin, waiting on
+    someone else). Uses _queue_of, so the first number is exactly the "To review" tab."""
+    stmt = select(Doctor).where(Doctor.verification_status == VerificationStatus.pending)
+    if not _is_super(user):
+        stmt = stmt.where(Doctor.id.in_(_clinic_doctor_ids(user.clinic_id)))
+    pending = list(await db.scalars(stmt))
+    if not pending:
+        return 0, 0
+    wps: dict[int, list] = {}
+    for w in await db.scalars(select(Workplace).where(Workplace.doctor_id.in_([d.id for d in pending]))):
+        wps.setdefault(w.doctor_id, []).append(w)
+    now = now_local()
+    review = sum(1 for d in pending if "review" in _queue_of(d, wps.get(d.id, []), now))
+    return review, len(pending) - review
 
 
 def _queue_of(d: Doctor, wps: list, now) -> set[str]:

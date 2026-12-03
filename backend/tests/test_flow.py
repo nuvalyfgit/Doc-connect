@@ -132,3 +132,12 @@ async def test_admin_scopes(client):
 
     ov = (await client.get("/api/admin/overview")).json()
     assert len(ov["daily"]) == 14 and ov["doctors"] >= 12
+
+    # The "Pending verification / needs review" tile links to the To review tab, so it
+    # must count what that tab shows. The approved doctor is still pending (no facility)
+    # but is waiting on the facility now, not on an admin: it used to be counted as
+    # "needs review" while the tab it linked to did not list it.
+    review = (await client.get("/api/admin/doctors", params={"queue": "review"})).json()
+    assert len(review) == 1
+    assert ov["pending_verification"] == len(review)
+    assert ov["pending_waiting"] == 1

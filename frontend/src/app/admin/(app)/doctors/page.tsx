@@ -36,7 +36,7 @@ function DoctorsAdmin() {
   const [act, setAct] = useState<Act | null>(null);
   const [text, setText] = useState("");
   const [registry, setRegistry] = useState("found");
-  const { data, isLoading } = useQuery({ queryKey: ["admin-doctors", queue, term], queryFn: () => api<Row[]>(`/api/admin/doctors${qs({ queue, q: term })}`) });
+  const { data, isLoading, error, refetch } = useQuery({ queryKey: ["admin-doctors", queue, term], queryFn: () => api<Row[]>(`/api/admin/doctors${qs({ queue, q: term })}`) });
   const run = useMutation({
     mutationFn: (a: Act) => {
       const path = a.kind === "profile" ? `/api/admin/doctors/${a.id}/profile` : `/api/admin/workplaces/${a.id}`;
@@ -61,7 +61,20 @@ function DoctorsAdmin() {
         </form>
       </div>
 
-      {isLoading ? <PageLoader /> : !data?.length ? <Empty title="Nothing here" /> : (
+      {/* A failed request used to fall through to "Nothing here", which hid real errors
+          behind what looks like an empty queue. */}
+      {isLoading ? <PageLoader /> : error ? (
+        <Empty
+          title="Couldn't load doctors"
+          body={error instanceof ApiError ? error.message : "The server didn't answer. Check your connection and try again."}
+          action={<button onClick={() => refetch()} className="btn btn-primary btn-sm">Try again</button>}
+        />
+      ) : !data?.length ? (
+        <Empty
+          title="Nothing here"
+          body={queue === "review" ? "Doctors waiting on their own documents are under Needs documents. Those approved but waiting for their facility to confirm them are under Verified, and doctors who haven't submitted yet are under Signing up." : undefined}
+        />
+      ) : (
         <div className="space-y-5">
           {data.map((d) => {
             const docs = d.documents;

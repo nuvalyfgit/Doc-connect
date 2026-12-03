@@ -11,7 +11,11 @@ import { rupees, shortDay, time12 } from "@/lib/format";
 import type { Appointment } from "@/lib/types";
 
 type Overview = {
-  today: number; live_now: number; waiting_now: number; revenue_30d: number; doctors: number; pending_verification: number;
+  today: number; live_now: number; waiting_now: number; revenue_30d: number; doctors: number;
+  /** Doctors in the "To review" tab: waiting on an admin. */
+  pending_verification: number;
+  /** Not yet visible to patients, but waiting on the doctor (documents) or the facility's reception. */
+  pending_waiting: number;
   clinics: number; patients: number | null; drop_rate_30d: number; by_mode_30d: Record<string, number>;
   daily: { date: string; booked: number; completed: number }[];
 };
@@ -58,7 +62,12 @@ export default function AdminOverview() {
             <div className="eyebrow text-ink-3">{l}</div>
             <div className="num mt-2 text-4xl font-bold">{v}</div>
             {s && <div className="mt-1 text-xs text-ink-3">{s}</div>}
-            {l === "Pending verification" && o.pending_verification > 0 && admin?.is_super && <Link href="/admin/doctors?status=pending" className="mt-3 inline-flex items-center gap-1 text-sm font-bold text-warn">Review <ArrowUpRight className="size-4" /></Link>}
+            {l === "Pending verification" && o.pending_waiting > 0 && (
+              <div className="mt-1 text-xs text-ink-3">
+                {o.pending_waiting} more waiting on the doctor or their facility (Needs documents / Verified tabs)
+              </div>
+            )}
+            {l === "Pending verification" && o.pending_verification > 0 && admin?.is_super && <Link href="/admin/doctors?queue=review" className="mt-3 inline-flex items-center gap-1 text-sm font-bold text-warn">Review <ArrowUpRight className="size-4" /></Link>}
           </div>
         ))}
       </div>
