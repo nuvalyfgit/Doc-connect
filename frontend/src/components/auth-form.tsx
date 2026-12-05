@@ -2,16 +2,20 @@
 
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { ArrowRight, MailCheck } from "lucide-react";
-import { ApiError, post } from "@/lib/api";
+import { ArrowRight, Check, Circle, Eye, EyeOff, MailCheck } from "lucide-react";
+import { GOOGLE_PROBLEM, GoogleSignIn } from "@/components/google-sign-in";
+import { useToast } from "@/components/providers";
+import { api, ApiError, post } from "@/lib/api";
+import { safeNext, withNext } from "@/lib/nav";
+import { passwordChecks, type PasswordPolicy } from "@/lib/password-policy";
 import type { Portal } from "@/lib/types";
 import { cx, Field, Logo, Spinner } from "@/components/ui";
 
 type Extra = { name: string; label: string; type?: string; options?: { value: string; label: string }[]; required?: boolean; hint?: string };
 
-const HOME: Record<Portal, string> = { patient: "/appointments", doctor: "/doctor", admin: "/admin" };
+const HOME: Record<Portal, string> = { patient: "/appointments", doctor: "/doctor", admin: "/admin", desk: "/desk" };
 
 /**
  * What a sign-in can answer. Administrators with a second factor get `mfa_required`
@@ -43,8 +47,6 @@ export function AuthForm({
   fields,
   footer,
   dark = false,
-  passwordHint,
-  passwordMinLength,
 }: {
   portal: Portal;
   mode: "login" | "register";
@@ -54,14 +56,21 @@ export function AuthForm({
   fields?: Extra[];
   footer?: React.ReactNode;
   dark?: boolean;
-  /** Sign-up only: shown under the password field. Doctors get the staff rule (12+). */
-  passwordHint?: string;
-  passwordMinLength?: number;
 }) {
   const router = useRouter();
   const params = useSearchParams();
   const qc = useQueryClient();
+  const toast = useToast();
   const [err, setErr] = useState("");
+  const [password, setPassword] = useState("");
+  // The rule the server will apply (10 for patients, 12 for doctors and admins), read
+  // from the server so the hint cannot drift from it (product review 2.3).
+  const { data: policy } = useQuery({
+    queryKey: ["password-policy", portal],
+    queryFn: () => api<PasswordPolicy>(`/api/auth/${portal}/password-policy`),
+    enabled: mode === "register",
+    staleTime: Infinity,
+  });
   const [busy, setBusy] = useState(false);
   // Set once the password is accepted and a second factor is still needed.
   const [mfaToken, setMfaToken] = useState<string | null>(null);
@@ -79,11 +88,10 @@ export function AuthForm({
 
   async function signedIn(serverNext?: string) {
     await qc.invalidateQueries({ queryKey: ["me", portal] });
-    const next = params.get("next");
     // The server knows where a doctor belongs (onboarding until verified); otherwise
-    // back to the page that sent them here, or the portal's home.
-    const target = serverNext?.startsWith("/") ? serverNext : next?.startsWith("/") ? next : HOME[portal];
-    router.replace(target);
+    // back to the page that sent them here (the doctor and slot they were booking,
+    // review 2.8), or the portal's home. Only paths on this site: see safeNext.
+    router.replace(safeNext(serverNext) ?? safeNext(params.get("next")) ?? HOME[portal]);
   }
 
   function showEmailStep(step: EmailStep) {
@@ -146,10 +154,15 @@ export function AuthForm({
     setNotice("");
     setBusy(true);
     try {
-      const res = await post<{ next?: string }>(`/api/auth/${portal}/email-code/verify`, {
+      const res = await post<{ next?: string; user?: { full_name?: string } }>(`/api/auth/${portal}/email-code/verify`, {
         verification_token: emailStep.verification_token,
         code: emailCode,
       });
+      if (mode === "register") {
+        // Review 2.6: say so. The redirect alone left people unsure it had worked.
+        const first = res?.user?.full_name?.replace(/^Dr\.?\s+/i, "").split(" ")[0];
+        toast(first ? `Account created. Welcome, ${first}!` : "Account created. Welcome!");
+      }
       await signedIn(res?.next);
     } catch (e) {
       setErr(e instanceof ApiError ? e.message : "Couldn't reach the server. Is the API running?");
@@ -265,6 +278,10 @@ export function AuthForm({
     <div className={cx("w-full max-w-md", dark && "[&_.label]:text-white/70")}>
       <h1 className={cx("display text-5xl font-bold", dark ? "text-white" : "text-ink")}>{title}</h1>
       <p className={cx("mt-3", dark ? "text-white/60" : "text-ink-2")}>{subtitle}</p>
+      {portal === "patient" && <GoogleSignIn dark={dark} next={safeNext(params.get("next")) ?? HOME.patient} />}
+      {GOOGLE_PROBLEM[params.get("google") ?? ""] && (
+        <div className="mt-6 rounded-xl bg-[#fffbeb] px-4 py-3 text-sm font-semibold text-warn">{GOOGLE_PROBLEM[params.get("google")!]}</div>
+      )}
       <form onSubmit={submit} className="mt-8 space-y-4">
         {mode === "register" && (
           <Field label="Full name">
@@ -292,17 +309,98 @@ export function AuthForm({
             )}
           </Field>
         ))}
-        <Field label="Password" hint={mode === "register" ? (passwordHint ?? "At least 8 characters. Mix three of: lowercase, uppercase, numbers, symbols, or use 16+.") : undefined}>
-          <input name="password" type="password" required minLength={mode === "register" ? (passwordMinLength ?? 8) : 1} className={inputCls} autoComplete={mode === "register" ? "new-password" : "current-password"} />
+        <Field label="Password">
+          <PasswordInput
+            value={password}
+            onChange={setPassword}
+            className={inputCls}
+            dark={dark}
+            minLength={mode === "register" ? policy?.min_length : undefined}
+            autoComplete={mode === "register" ? "new-password" : "current-password"}
+          />
+          {mode === "register" && policy && (
+            <ul className="mt-2 space-y-1 text-xs" aria-live="polite">
+              {passwordChecks(password, policy).map((c) => (
+                <li key={c.label} className={cx("flex items-start gap-1.5", c.ok ? (dark ? "text-lime" : "text-brand") : dark ? "text-white/50" : "text-ink-3")}>
+                  {c.ok ? <Check className="mt-px size-3.5 shrink-0" /> : <Circle className="mt-px size-3.5 shrink-0" />}
+                  <span>{c.label}</span>
+                </li>
+              ))}
+            </ul>
+          )}
         </Field>
         {err && <div className="rounded-xl bg-[#fef2f2] px-4 py-3 text-sm font-semibold text-danger">{err}</div>}
         <button disabled={busy} className={cx("btn h-12 w-full text-base", dark ? "btn-lime" : "btn-primary")}>
-          {busy ? <Spinner className={dark ? "text-brand-900" : "text-white"} /> : <>{mode === "login" ? "Sign in" : "Create account"} <ArrowRight className="size-4" /></>}
+          {busy ? (
+            // Sending the code waits for the mail server, a few seconds (review 2.4): say so.
+            <>
+              <Spinner className={dark ? "text-brand-900" : "text-white"} />
+              {mode === "register" && <span className="ml-2">Sending your code…</span>}
+            </>
+          ) : (
+            <>{mode === "login" ? "Sign in" : "Create account"} <ArrowRight className="size-4" /></>
+          )}
         </button>
       </form>
       {footer && <div className={cx("mt-6 text-sm", dark ? "text-white/60 [&_a]:text-lime" : "text-ink-3")}>{footer}</div>}
     </div>
   );
+}
+
+/** A password field with a Show/Hide button (product review 2.3). */
+export function PasswordInput({
+  value,
+  onChange,
+  className,
+  dark = false,
+  minLength,
+  autoComplete,
+  name = "password",
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  className: string;
+  dark?: boolean;
+  minLength?: number;
+  autoComplete: string;
+  name?: string;
+}) {
+  const [shown, setShown] = useState(false);
+  return (
+    <div className="relative">
+      <input
+        name={name}
+        type={shown ? "text" : "password"}
+        required
+        minLength={minLength}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        autoComplete={autoComplete}
+        autoCapitalize="none"
+        spellCheck={false}
+        className={cx(className, "pr-12")}
+      />
+      <button
+        type="button"
+        onClick={() => setShown((v) => !v)}
+        aria-label={shown ? "Hide password" : "Show password"}
+        aria-pressed={shown}
+        className={cx("absolute inset-y-0 right-0 grid w-12 place-items-center rounded-r-xl", dark ? "text-white/50 hover:text-white" : "text-ink-3 hover:text-ink")}
+      >
+        {shown ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+      </button>
+    </div>
+  );
+}
+
+/**
+ * A link to the other auth page (sign-in <-> sign-up) that keeps `?next=`, so a patient
+ * who was booking a doctor and switches to "Create an account" still comes back to that
+ * doctor and slot afterwards (product review 2.8).
+ */
+export function CarryNextLink({ href, children }: { href: string; children: React.ReactNode }) {
+  const params = useSearchParams();
+  return <PortalLink href={withNext(href, params.get("next"))}>{children}</PortalLink>;
 }
 
 /** Split-screen frame for patient auth pages. */

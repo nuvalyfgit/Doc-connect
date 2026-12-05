@@ -35,6 +35,9 @@ def clinic_out(c: Clinic | None) -> dict | None:
         "city": c.city,
         "phone": c.phone,
         "is_active": c.is_active,
+        # Set by the doctor (review 2.1); lets a patient's browser estimate travel time.
+        "latitude": c.latitude,
+        "longitude": c.longitude,
     }
 
 
@@ -71,6 +74,15 @@ def doctor_out(d: Doctor, stats: DoctorStats | None = None) -> dict:
     }
 
 
+def vitals_out(v: dict | None) -> dict:
+    """Recorded vitals plus BMI, worked out here so every screen shows the same number."""
+    out = dict(v or {})
+    weight, height = out.get("weight_kg"), out.get("height_cm")
+    if weight and height:
+        out["bmi"] = round(weight / (height / 100) ** 2, 1)
+    return out
+
+
 def prescription_out(rx: Prescription | None) -> dict | None:
     if not rx:
         return None
@@ -80,6 +92,7 @@ def prescription_out(rx: Prescription | None) -> dict | None:
         "tests": rx.tests or [],
         "advice": rx.advice,
         "follow_up_date": iso(rx.follow_up_date),
+        "vitals": vitals_out(rx.vitals),
         "status": rx.status,
         "version": rx.version,
         "finalized_at": iso(rx.finalized_at),
@@ -182,6 +195,7 @@ def rx_fields(rx: Prescription) -> dict:
         "tests": rx.tests or [],
         "advice": rx.advice,
         "follow_up_date": iso(rx.follow_up_date),
+        "vitals": rx.vitals or {},
     }
 
 
@@ -194,6 +208,7 @@ def shared_prescription(rx: Prescription | None, last_shared: dict | None) -> di
     if rx.version and last_shared:
         return {
             **last_shared,
+            "vitals": vitals_out(last_shared.get("vitals")),  # versions shared before 3.6 have none
             "status": "final",
             "version": rx.version,
             "finalized_at": iso(rx.finalized_at),

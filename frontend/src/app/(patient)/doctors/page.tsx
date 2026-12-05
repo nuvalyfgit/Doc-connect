@@ -3,7 +3,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState } from "react";
-import { Building2, Search, SlidersHorizontal, Video, X } from "lucide-react";
+import { Building2, MapPin, Search, SlidersHorizontal, Video, X } from "lucide-react";
 import { DoctorCard } from "@/components/patient/doctor-card";
 import { cx, Empty, PageLoader } from "@/components/ui";
 import { api, qs } from "@/lib/api";
@@ -33,6 +33,9 @@ function DoctorSearch() {
   useEffect(() => setQ(get("q")), [params]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const { data: specs } = useQuery({ queryKey: ["specialties"], queryFn: () => api<Specialty[]>("/api/specialties") });
+  // The city picker used to live only on the home page, which signed-in patients don't
+  // pass through, so they had no way to change city (product review 2.9).
+  const { data: cities } = useQuery({ queryKey: ["cities"], queryFn: () => api<{ city: string }[]>("/api/cities"), staleTime: 3_600_000 });
   const filters = {
     q: get("q"), specialty: get("specialty"), city: get("city"), mode: get("mode"), gender: get("gender"),
     max_fee: get("max_fee"), available_today: get("today") === "1", sort: get("sort") || "best",
@@ -79,6 +82,19 @@ function DoctorSearch() {
             </button>
           ))}
         </div>
+        <label className="relative flex shrink-0 items-center">
+          <MapPin className="pointer-events-none absolute left-3 size-3.5 text-brand" />
+          <span className="sr-only">City</span>
+          <select
+            value={filters.city}
+            onChange={(e) => set({ city: e.target.value })}
+            className={cx("h-9 rounded-full border bg-white pl-8 pr-3 text-sm font-semibold", filters.city ? "border-ink" : "border-line text-ink-2")}
+          >
+            <option value="">All cities</option>
+            {filters.city && !cities?.some((c) => c.city === filters.city) && <option value={filters.city}>{filters.city}</option>}
+            {cities?.map((c) => <option key={c.city} value={c.city}>{c.city}</option>)}
+          </select>
+        </label>
         <Toggle on={filters.available_today} onClick={() => set({ today: filters.available_today ? "" : "1" })}>Available today</Toggle>
         <Toggle on={filters.gender === "female"} onClick={() => set({ gender: filters.gender === "female" ? "" : "female" })}>Female doctor</Toggle>
         <Toggle on={filters.max_fee === "600"} onClick={() => set({ max_fee: filters.max_fee === "600" ? "" : "600" })}>Under ₹600</Toggle>
@@ -102,7 +118,7 @@ function DoctorSearch() {
           </div>
         </aside>
         <div className="space-y-4">
-          {(filters.q || filters.specialty || filters.mode || filters.available_today || filters.gender || filters.max_fee) && (
+          {(filters.q || filters.specialty || filters.city || filters.mode || filters.available_today || filters.gender || filters.max_fee) && (
             <button onClick={() => router.replace(path)} className="inline-flex items-center gap-1.5 text-sm font-semibold text-ink-3 hover:text-ink">
               <X className="size-4" /> Clear filters
             </button>

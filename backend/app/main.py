@@ -11,7 +11,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from app.config import get_settings
 from app.db import create_all
 from app.observability import configure_logging, init_sentry, new_request_id, request_id
-from app.routers import admin, auth, doctor, onboarding, patient, public
+from app.routers import admin, auth, desk, doctor, google_auth, onboarding, patient, public
 from app.startup_checks import check_production_config
 
 settings = get_settings()
@@ -33,6 +33,14 @@ if settings.is_protected and not settings.email_configured:
     log.error(
         "SMTP is not configured (SMTP_HOST / SMTP_FROM): new patients and doctors cannot "
         "verify their email, so they cannot sign up. See the Email section of .env.example."
+    )
+
+# Google sign-in is optional, so half a configuration only warns: the button stays
+# hidden, and this line says why.
+if bool(settings.google_client_id.strip()) != bool(settings.google_client_secret.strip()):
+    log.warning(
+        "Google sign-in is off: set both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET "
+        "(see docs/deploy/integrations.md, section 4)."
     )
 
 # Swagger UI loads its own assets, so the strict API policy would break these paths.
@@ -181,7 +189,18 @@ async def request_context(request: Request, call_next):
         request_id.reset(token)
 
 
-for r in (auth.router, onboarding.router, public.router, patient.router, doctor.router, admin.router):
+for r in (
+    auth.router,
+    google_auth.router,
+    onboarding.router,
+    public.router,
+    patient.router,
+    doctor.router,
+    admin.router,
+    desk.router,
+    desk.staff_router,
+    desk.invite_router,
+):
     app.include_router(r)
 
 

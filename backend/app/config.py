@@ -189,6 +189,15 @@ class Settings(BaseSettings):
     smtp_from: str = ""
     smtp_timeout_seconds: float = 15.0
 
+    # "Continue with Google" for patients (product review 2.5). Off until both the client
+    # ID and secret are set: Google Cloud Console -> APIs & Services -> Credentials ->
+    # OAuth client ID (type: Web application). Its authorised redirect URI must be
+    # GOOGLE_REDIRECT_URI exactly; left empty, that is the first CORS origin followed by
+    # /api/auth/patient/google/callback (https://your-domain/api/auth/patient/google/callback).
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    google_redirect_uri: str = ""
+
     # In-app visit reminders (day before and ~2 hours before), checked every 5 minutes.
     reminders_enabled: bool = True
 
@@ -258,6 +267,12 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def public_origin(self) -> str:
+        """The site's own address, for links in emails and OAuth redirects: the first CORS
+        origin, which in deployed environments is PUBLIC_URL."""
+        return (self.cors_origin_list or ["http://localhost:3000"])[0].rstrip("/")
 
     @property
     def enabled_feature_list(self) -> frozenset[str]:

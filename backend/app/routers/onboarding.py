@@ -7,6 +7,7 @@ reception confirmation link (gate III), schedule and fee, submit and appeal.
 import difflib
 import re
 import secrets
+from datetime import timedelta
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile
@@ -19,6 +20,7 @@ from app.config import get_settings
 from app.deps import DB, _current_doctor_user, optional_user, require_second_factor
 from app.models import (
     Appointment,
+    AuditLog,
     Clinic,
     ConsultMode,
     Doctor,
@@ -78,6 +80,29 @@ class FacilityIn(BaseModel):
     reception_email: str | None = Field(default=None, max_length=255)
     rohini_id: str | None = Field(default=None, max_length=30)
     ogd_hospital_id: int | None = None
+
+
+class FacilityEditIn(BaseModel):
+    """A facility's details after it was added (product review 3.3). The kind and the
+    national-list link are fixed: to change those, remove the facility and add it again."""
+
+    name: str = Field(min_length=3, max_length=160)
+    address: str = Field(min_length=5, max_length=255)
+    locality: str = Field(default="", max_length=80)
+    state: str
+    district: str = Field(min_length=2, max_length=80)
+    pincode: str = Field(pattern=r"^\d{6}$")
+    reception_phone: str | None = Field(default=None, max_length=20)
+    reception_email: str | None = Field(default=None, max_length=255)
+    rohini_id: str | None = Field(default=None, max_length=30)
+    # The map pin (review 2.1). Only changed when sent; within India's bounds.
+    latitude: float | None = Field(default=None, ge=6, le=37.5)
+    longitude: float | None = Field(default=None, ge=68, le=97.5)
+
+
+# A changed facility is confirmed again by its reception. Capped so the edit form
+# can't be used to send link after link to someone.
+RECHECKS_PER_DAY = 3
 
 
 # ---------------------------------------------------------------- mobile OTP
@@ -233,6 +258,7 @@ def workplace_out(w: Workplace, docs: list[DoctorDocument]) -> dict:
         "reception_phone": w.reception_phone,
         "reception_email": w.reception_email,
         "confirm_status": w.confirm_status,
+        "link_channel": v.link_channel(w),
         "confirm_expires_at": iso(w.confirm_expires_at),
         "confirmed_via": w.confirmed_via,
         "sends_left": max(0, v.MAX_SENDS - w.confirm_sends),
@@ -246,6 +272,8 @@ def workplace_out(w: Workplace, docs: list[DoctorDocument]) -> dict:
             "locality": w.clinic.locality,
             "city": w.clinic.city,
             "phone": w.clinic.phone,
+            "latitude": w.clinic.latitude,
+            "longitude": w.clinic.longitude,
         },
         "practice": {
             "id": p.id,
@@ -488,6 +516,30 @@ async def digilocker_unavailable(body: dict, user: DoctorUser, db: DB):
 # ---------------------------------------------------------------- gates II and III: facilities
 
 
+async def _check_reception_contact(db, user: User, phone: str | None, email: str | None) -> None:
+    """Gate III is the facility's reception confirming the doctor works there. A contact
+    that reaches the doctor (or any doctor) instead would let them confirm themselves,
+    so it is refused (product review 3.10). This used to compare the phone with the
+    doctor's own only, and only when the account had one: email-joined doctors usually
+    don't, and the reception email was never checked at all."""
+    own = "Use the facility's own reception {what}, not yours: they confirm you work there."
+    if email and email == (user.email or "").lower():
+        raise HTTPException(422, own.format(what="email"))
+    if phone and user.phone and re.sub(r"\D", "", user.phone)[-10:] == phone[-10:]:
+        raise HTTPException(422, own.format(what="number"))
+    doctor_contact = (
+        "This {what} belongs to a doctor's account on DocConnect. Use the facility's own reception {what}."
+    )
+    if phone and await db.scalar(
+        select(User.id).where(User.role == Role.doctor, User.phone.like(f"%{phone[-10:]}")).limit(1)
+    ):
+        raise HTTPException(422, doctor_contact.format(what="number"))
+    if email and await db.scalar(
+        select(User.id).where(User.role == Role.doctor, func.lower(User.email) == email).limit(1)
+    ):
+        raise HTTPException(422, doctor_contact.format(what="email"))
+
+
 @router.post("/doctor/onboarding/workplaces", status_code=201)
 async def add_workplace(body: FacilityIn, user: DoctorUser, db: DB):
     d = await _doctor(db, user)
@@ -507,8 +559,7 @@ async def add_workplace(body: FacilityIn, user: DoctorUser, db: DB):
             422,
             "Add the reception or admin phone number or email. We send them a link to confirm you work there.",
         )
-    if phone and user.phone and phone[-10:] == user.phone[-10:]:
-        raise HTTPException(422, "Use the facility's reception number, not your own phone")
+    await _check_reception_contact(db, user, phone, email)
     ogd = None
     if body.kind == "public_hospital" and body.ogd_hospital_id:
         ogd = await db.get(OgdHospital, body.ogd_hospital_id)
@@ -577,6 +628,143 @@ async def resend_link(workplace_id: int, user: DoctorUser, db: DB):
     if w.confirm_status == "approved":
         raise HTTPException(409, "The facility has already confirmed you")
     await v.send_confirmation(db, w, d, user.full_name)
+    await db.commit()
+    return await onboarding_state(user, db)
+
+
+@router.put("/doctor/onboarding/workplaces/{workplace_id}")
+async def edit_workplace(workplace_id: int, body: FacilityEditIn, user: DoctorUser, db: DB):
+    """Correct a facility after adding it, including after it is verified (product review 3.3).
+
+    The locality, which only helps patients find the place, changes at once. What the
+    checks were about changes the checks: a new name, address, state, district,
+    pincode or ROHINI ID sends the facility back to our team (gate II) and to its
+    reception (gate III), since what they checked and confirmed was the old facility.
+    A new reception contact is asked to confirm (gate III). Until then patients can't
+    book this facility; bookings already made are kept. Hours and fee have their own
+    endpoint and never need a re-check.
+    """
+    d = await _doctor(db, user)
+    if not d:
+        raise HTTPException(404, "Facility not found")
+    if d.profile_status == "suspended":
+        raise HTTPException(409, "Your account is suspended")
+    wps = await _workplaces(db, d.id)
+    w = next((x for x in wps if x.id == workplace_id), None)
+    if not w:
+        raise HTTPException(404, "Facility not found")
+    if body.state not in v.STATES:
+        raise HTTPException(422, "Pick the state from the list")
+    phone = otp.normalise_phone(body.reception_phone) if body.reception_phone else None
+    email = (body.reception_email or "").strip().lower() or None
+    if not phone and not email:
+        raise HTTPException(
+            422,
+            "Add the reception or admin phone number or email. We send them a link to confirm you work there.",
+        )
+    clinic = w.clinic
+    new = {
+        "name": body.name.strip()[:160],
+        "address": body.address.strip(),
+        "state": body.state,
+        "district": body.district.strip(),
+        "pincode": body.pincode,
+        "rohini_id": (body.rohini_id or "").strip() or None,
+    }
+    old = {
+        "name": clinic.name,
+        "address": clinic.address,
+        "state": w.state,
+        "district": w.district,
+        "pincode": w.pincode,
+        "rohini_id": w.rohini_id,
+    }
+    if w.kind != WorkplaceKind.private_hospital:
+        new["rohini_id"] = old["rohini_id"]  # only private hospitals have one
+    changed = sorted(k for k in new if new[k] != old[k])
+    contact_changed = (phone, email) != (w.reception_phone, w.reception_email)
+    if w.ogd_hospital_id and changed:
+        raise HTTPException(
+            422,
+            "This hospital was picked from the national hospital list, so its name and address come from "
+            "there. If it's the wrong one, remove it and add the right one.",
+        )
+    pin_sent = bool({"latitude", "longitude"} & body.model_fields_set)
+    if pin_sent and (body.latitude is None) != (body.longitude is None):
+        raise HTTPException(422, "Give both latitude and longitude, or neither")
+    pin_changed = pin_sent and (body.latitude, body.longitude) != (clinic.latitude, clinic.longitude)
+    if (changed or pin_changed) and await db.scalar(
+        select(Practice.id).where(Practice.clinic_id == clinic.id, Practice.id != w.practice_id).limit(1)
+    ):
+        raise HTTPException(
+            409, "Other doctors are listed at this facility, so its details can only be changed by our team."
+        )
+    if changed and any(
+        x.id != w.id and x.clinic.name.lower() == new["name"].lower() and x.pincode == new["pincode"]
+        for x in wps
+    ):
+        raise HTTPException(409, "You've already added this facility")
+    if contact_changed:
+        await _check_reception_contact(db, user, phone, email)
+    recheck = bool(changed) or contact_changed
+    if recheck:
+        since = now_local() - timedelta(days=1)
+        recent = await db.scalar(
+            select(func.count(AuditLog.id)).where(
+                AuditLog.action == "facility.recheck",
+                AuditLog.entity_id == str(w.id),
+                AuditLog.at >= since,
+            )
+        )
+        if (recent or 0) >= RECHECKS_PER_DAY:
+            raise HTTPException(
+                429, "You've changed this facility's details several times today. Try again tomorrow."
+            )
+
+    clinic.locality = body.locality.strip() or new["district"]
+    # The map pin only helps patients estimate travel time, so it changes at once.
+    if pin_changed:
+        clinic.latitude, clinic.longitude = body.latitude, body.longitude
+    if changed:
+        clinic.name = new["name"]
+        clinic.address = new["address"]
+        clinic.city = new["district"]
+        w.state = new["state"]
+        w.district = new["district"]
+        w.pincode = new["pincode"]
+        w.rohini_id = new["rohini_id"]
+        w.status = WorkplaceStatus.in_review
+        w.note = "You changed the facility's details, so we're checking them again."
+    if contact_changed:
+        w.reception_phone = phone
+        w.reception_email = email
+        clinic.phone = phone
+    if recheck:
+        # Start gate III again: the old link dies, and the sends count starts over for
+        # what is now a different facility or a different contact.
+        w.confirm_status = "not_sent"
+        w.confirm_token_hash = None
+        w.confirmed_at = None
+        w.confirmed_via = None
+        w.confirm_sends = 0
+        await v.send_confirmation(db, w, d, user.full_name)
+        await audit(
+            db,
+            user.id,
+            "facility.recheck",
+            "workplace",
+            w.id,
+            {"fields": changed, "contact": contact_changed},
+        )
+    await v.refresh_badge(db, d)
+    await audit(
+        db,
+        user.id,
+        "facility.edit",
+        "workplace",
+        w.id,
+        {"fields": changed, "contact": contact_changed, "map_pin": pin_changed},
+    )
     await db.commit()
     return await onboarding_state(user, db)
 

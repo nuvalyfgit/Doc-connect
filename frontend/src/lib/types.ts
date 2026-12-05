@@ -1,4 +1,6 @@
-export type Portal = "patient" | "doctor" | "admin";
+import type { Vitals } from "@/lib/vitals";
+
+export type Portal = "patient" | "doctor" | "admin" | "desk";
 export type Mode = "in_clinic" | "video";
 export type AppointmentStatus = "confirmed" | "checked_in" | "in_consult" | "completed" | "cancelled" | "no_show";
 
@@ -17,6 +19,8 @@ export interface Specialty { id: number; name: string; slug: string; blurb: stri
 
 export interface Clinic {
   id: number; name: string; address: string; locality: string; city: string; phone: string | null; is_active: boolean;
+  /** Map pin set by the doctor (review 2.1); null until then. */
+  latitude?: number | null; longitude?: number | null;
   doctor_count?: number;
 }
 
@@ -49,6 +53,8 @@ export interface Prescription {
   medicines: { name: string; dosage: string; frequency: string; duration: string; notes: string }[];
   tests: string[]; advice: string; follow_up_date: string | null; updated_at: string | null;
   status?: "draft" | "final"; version?: number; finalized_at?: string | null;
+  /** Taken at this visit (review 3.6). Absent on versions shared before vitals existed. */
+  vitals?: Vitals;
 }
 
 export interface Appointment {
@@ -111,8 +117,12 @@ export interface Workplace {
   state: string; district: string; pincode: string; rohini_id: string | null; ogd_hospital_id: number | null;
   reception_phone: string | null; reception_email: string | null;
   confirm_status: "not_sent" | "sent" | "approved" | "declined" | "expired"; confirm_expires_at: string | null; confirmed_via: string | null;
+  /** How the reception's link travels (review 3.1): no SMS yet, so phone-only reaches nobody. */
+  link_channel?: "email" | "test" | "none";
   sends_left: number; dev_link: string | null; bookable: boolean; documents: Doc[];
-  clinic: { id: number; name: string; address: string; locality: string; city: string; phone: string | null };
+  /** Admin view only: the reception contact is the doctor's own (review 3.10). */
+  contact_is_doctors?: boolean;
+  clinic: { id: number; name: string; address: string; locality: string; city: string; phone: string | null; latitude?: number | null; longitude?: number | null };
   practice: { id: number; fee: number; slot_minutes: number; is_active: boolean; rules: { weekday: number; start_time: string; end_time: string }[] };
 }
 

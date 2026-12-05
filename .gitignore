@@ -15,6 +15,9 @@ docs/ops/production-readiness.md
 # Point-in-time security findings: same reason, more so — these name unfixed weaknesses
 # with file paths and reproduction steps.
 docs/ops/security-findings*.md
+# Product review tracker: lists unfixed gaps (including a verification loophole) and
+# names the reviewer. Same reasoning as above.
+docs/ops/product-review-*.md
 
 # python
 .venv/

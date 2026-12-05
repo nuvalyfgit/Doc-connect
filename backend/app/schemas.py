@@ -1,7 +1,7 @@
 from datetime import date, datetime, time
 from typing import Literal
 
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 
 class LoginIn(BaseModel):
@@ -13,7 +13,10 @@ class RegisterIn(BaseModel):
     full_name: str = Field(min_length=2, max_length=120)
     email: EmailStr
     phone: str | None = Field(default=None, max_length=20)
-    password: str = Field(min_length=8, max_length=128)
+    # No length here: services/passwords.validate owns the rule (10, or 12 for staff)
+    # and words its refusal for a person. A schema minimum of 8 used to answer first,
+    # with a different number and a machine message (product review 2.3).
+    password: str = Field(min_length=1, max_length=128)
 
 
 class DoctorApplyIn(RegisterIn):
@@ -25,10 +28,31 @@ class DoctorApplyIn(RegisterIn):
 
 
 class ProfileIn(BaseModel):
+    """A family member a patient books for (product review 2.7)."""
+
     name: str = Field(min_length=2, max_length=120)
     relation: Literal["self", "spouse", "child", "parent", "sibling", "other"] = "other"
     gender: Literal["male", "female", "other"] | None = None
     date_of_birth: date | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, v: str) -> str:
+        v = " ".join(v.split())
+        if len(v) < 2:
+            raise ValueError("Enter their name")
+        return v
+
+    @field_validator("date_of_birth")
+    @classmethod
+    def _dob(cls, v: date | None) -> date | None:
+        if v is None:
+            return v
+        if v > date.today():
+            raise ValueError("Date of birth can't be in the future")
+        if v.year < 1900:
+            raise ValueError("Check the year of birth")
+        return v
 
 
 class BookIn(BaseModel):
@@ -114,12 +138,65 @@ class MedicineIn(BaseModel):
     notes: str = Field(default="", max_length=200)
 
 
+# What a person can plausibly measure, so a slip of the keyboard (pulse 720, weight
+# 7000) is caught at the desk instead of printed on a prescription.
+VITAL_RANGES: dict[str, tuple[float, float, str]] = {
+    "bp_systolic": (50, 260, "Systolic blood pressure should be between 50 and 260 mmHg"),
+    "bp_diastolic": (30, 160, "Diastolic blood pressure should be between 30 and 160 mmHg"),
+    "pulse": (20, 250, "Pulse should be between 20 and 250 per minute"),
+    "temperature_f": (90, 110, "Temperature should be between 90 and 110 °F"),
+    "spo2": (50, 100, "SpO2 should be between 50 and 100%"),
+    "resp_rate": (5, 60, "Breathing rate should be between 5 and 60 per minute"),
+    "weight_kg": (0.5, 300, "Weight should be between 0.5 and 300 kg"),
+    "height_cm": (30, 250, "Height should be between 30 and 250 cm"),
+    "blood_sugar": (20, 600, "Blood sugar should be between 20 and 600 mg/dL"),
+}
+
+
+class VitalsIn(BaseModel):
+    """Vitals taken at a visit (product review 3.6). All optional: record what was measured."""
+
+    bp_systolic: int | None = None
+    bp_diastolic: int | None = None
+    pulse: int | None = None
+    temperature_f: float | None = None
+    spo2: int | None = None
+    resp_rate: int | None = None
+    weight_kg: float | None = None
+    height_cm: float | None = None
+    blood_sugar: int | None = None  # mg/dL
+    sugar_timing: Literal["fasting", "random", "post_meal"] | None = None
+
+    @model_validator(mode="after")
+    def _plausible(self) -> "VitalsIn":
+        for key, (low, high, message) in VITAL_RANGES.items():
+            value = getattr(self, key)
+            if value is not None and not low <= value <= high:
+                raise ValueError(message)
+        if (self.bp_systolic is None) != (self.bp_diastolic is None):
+            raise ValueError("Enter both blood pressure numbers, like 120/80")
+        if (
+            self.bp_systolic is not None
+            and self.bp_diastolic is not None
+            and self.bp_systolic <= self.bp_diastolic
+        ):
+            raise ValueError("The first blood pressure number should be the higher one, like 120/80")
+        if self.blood_sugar is None:
+            self.sugar_timing = None
+        for key in ("temperature_f", "weight_kg", "height_cm"):
+            value = getattr(self, key)
+            if value is not None:
+                setattr(self, key, round(value, 1))
+        return self
+
+
 class PrescriptionIn(BaseModel):
     diagnosis: str = Field(default="", max_length=300)
     medicines: list[MedicineIn] = Field(default_factory=list, max_length=30)
     tests: list[str] = Field(default_factory=list, max_length=20)
     advice: str = Field(default="", max_length=2000)
     follow_up_date: date | None = None
+    vitals: VitalsIn | None = None
 
 
 class DoctorUpdateIn(BaseModel):

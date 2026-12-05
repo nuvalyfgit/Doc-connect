@@ -1,7 +1,7 @@
 # Integrations
 
-Video consults, EMR sync and error tracking. All three are **off by default and safe to
-leave off** — the app runs without them, which is why only the video variables appear in
+Video consults, EMR sync, error tracking and Google sign-in. All four are **off by
+default and safe to leave off** — the app runs without them, which is why only the video variables appear in
 `.env.example` at all. The EMR and S3 variables are read if you set them and are
 documented here rather than cluttering a file you have to fill in on day one.
 
@@ -309,6 +309,44 @@ against the same sensitive-key list the logger uses. Trace sampling is 10%.
 
 It is worth having. Without it, the only record of a 500 is a log line nobody is
 watching.
+
+---
+
+## 4. Google sign-in (patients)
+
+```ini
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+GOOGLE_REDIRECT_URI=   # optional
+```
+
+Adds **Continue with Google** to the patient sign-in and sign-up pages. Until both the ID
+and the secret are set the button is hidden and the endpoints answer 404.
+
+1. [Google Cloud Console](https://console.cloud.google.com/) → create (or pick) a project.
+2. **APIs & Services → OAuth consent screen**: user type *External*; app name
+   "NuvaLyf DocConnect"; support email; your domain under *Authorised domains*; the
+   privacy and terms links (`https://your-domain/legal/privacy`, `/legal/terms`).
+   Scopes: `openid`, `email`, `profile` only — no sensitive scopes, so no Google review
+   is needed. **Publish** the app, or only listed test users can sign in.
+3. **APIs & Services → Credentials → Create credentials → OAuth client ID**, type
+   *Web application*. Under **Authorised redirect URIs** add exactly:
+   `https://your-domain/api/auth/patient/google/callback`
+4. Copy the client ID and secret into Dokploy's Environment tab and redeploy.
+5. Check: `curl https://your-domain/api/auth/patient/google` answers `{"enabled": true}`,
+   and the button appears on `/login`.
+
+`GOOGLE_REDIRECT_URI` is only needed if the site is served on a different address from
+the first `CORS_ORIGINS` entry; it must match the console setting character for
+character, or Google refuses with `redirect_uri_mismatch`.
+
+**How it behaves.** Patients only. Google has already proved the email address, so there
+is no emailed code. An existing patient with the same address is signed in to that
+account. An address belonging to a doctor or administrator is refused and sent to its
+own sign-in, and an account with an authenticator app is sent to the password sign-in,
+so a second factor is never skipped. An account created through Google has no usable
+password and signs in with Google. Nothing Google returns is stored except the name and
+email address.
 
 ---
 

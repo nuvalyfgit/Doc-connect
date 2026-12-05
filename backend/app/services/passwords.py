@@ -51,6 +51,20 @@ KNOWN_DEFAULTS = {
 }
 
 
+PASSPHRASE_LENGTH = 16  # from here on, the mix-of-characters rule no longer applies
+
+
+def policy(*, staff: bool = False) -> dict:
+    """The rules as the sign-up form shows them. Served by GET /api/auth/{portal}/
+    password-policy, so the hint under the field is read from here and can never again
+    say 8 while the rule says 10 (product review 2.3)."""
+    return {
+        "min_length": MIN_LENGTH_STAFF if staff else MIN_LENGTH,
+        "passphrase_length": PASSPHRASE_LENGTH,
+        "classes_required": 3,
+    }
+
+
 class WeakPassword(ValueError):
     """Why this password was refused, phrased for the person who typed it."""
 
@@ -73,7 +87,7 @@ def check_strength(pw: str, *, staff: bool = False) -> None:
         raise WeakPassword("That password repeats too few different characters.")
     # A long passphrase is strong without punctuation, so the class rule only applies
     # below the length where that stops being true.
-    if len(pw) < 16 and _character_classes(pw) < 3:
+    if len(pw) < PASSPHRASE_LENGTH and _character_classes(pw) < 3:
         raise WeakPassword(
             "Mix at least three of: lowercase, uppercase, numbers, symbols — "
             "or use a longer passphrase of 16+ characters."

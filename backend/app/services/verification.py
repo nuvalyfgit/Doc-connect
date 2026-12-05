@@ -237,7 +237,8 @@ async def send_confirmation(db: AsyncSession, w: Workplace, doctor: Doctor, doct
     w.confirm_sends += 1
     w.confirm_status = "sent"
     link = f"/confirm/{token}"
-    w.dev_link = link if settings.otp_dev_echo else None
+    w.dev_link = link if get_settings().otp_dev_echo else None
+    await _email_reception(db, w, doctor_name, link)
     # Task P0-27: this used to log the doctor's name and registration number together
     # with the facility's reception phone and email. Only the ids are logged now; the
     # message itself is assembled by the SMS/WhatsApp sender when task P3-04 lands.
@@ -246,6 +247,62 @@ async def send_confirmation(db: AsyncSession, w: Workplace, doctor: Doctor, doct
     log.info(
         "workplace confirmation queued: workplace=%s doctor=%s send=%s", w.id, doctor.id, w.confirm_sends
     )
+
+
+def link_channel(w: Workplace) -> str:
+    """How the reception's link travels (product review 3.1). No SMS provider is
+    connected yet, so a phone number alone reaches nobody: "email" when there is a
+    reception email and mail is set up, "test" when the link is shown on screen
+    (development), else "none"."""
+    s = get_settings()  # per call, not the import-time copy: tests and reloads swap it
+    if w.reception_email and s.email_configured:
+        return "email"
+    return "test" if s.otp_dev_echo else "none"
+
+
+def _one_line(text: str) -> str:
+    return " ".join((text or "").split())
+
+
+async def _email_reception(db: AsyncSession, w: Workplace, doctor_name: str, link: str) -> None:
+    """Email the confirmation link to the facility's reception, if it gave an email
+    (product review 3.1). SMS waits for a provider; this works today. A failed send is
+    logged, not raised: the doctor can resend, and our team can confirm by phone."""
+    if link_channel(w) != "email":
+        return
+    from app.models import Clinic
+    from app.services import mailer
+    from app.services.notify import log
+
+    clinic = await db.get(Clinic, w.clinic_id)
+    facility = _one_line(clinic.name if clinic else "your facility")
+    doctor = _one_line(doctor_name)
+    days = LINK_TTL.days
+    address = f", {_one_line(clinic.address)}" if clinic and clinic.address else ""
+    text = "\n".join(
+        [
+            "Hello,",
+            "",
+            f"{doctor} has listed {facility}{address} as a place where they see patients on "
+            "NuvaLyf DocConnect, and gave this email address as the facility's reception or "
+            "admin contact.",
+            "",
+            "Before patients can book them there, the facility needs to confirm it. Please "
+            "open this link and choose Confirm or Decline:",
+            "",
+            f"{get_settings().public_origin}{link}",
+            "",
+            f"The link works once and expires in {days} days. If you don't know this doctor, "
+            "choose Decline, or ignore this email.",
+            "",
+            "NuvaLyf DocConnect",
+            "",
+        ]
+    )
+    try:
+        await mailer.send(w.reception_email or "", f"Please confirm: does {doctor} work at {facility}?", text)
+    except (mailer.MailFailed, mailer.MailNotConfigured) as e:
+        log.warning("reception confirmation email not sent: workplace=%s (%s)", w.id, e)
 
 
 async def workplace_by_token(db: AsyncSession, token: str) -> Workplace | None:

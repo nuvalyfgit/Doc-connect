@@ -36,7 +36,7 @@ from app.serializers import (
     queue_out,
     rx_fields,
 )
-from app.services import features, platform_settings, video
+from app.services import consent, features, platform_settings, video
 from app.services.audit import audit
 from app.services.booking import (
     create_walk_in,
@@ -67,6 +67,8 @@ class CallNextIn(BaseModel):
 class VideoPracticeIn(BaseModel):
     fee: int
     slot_minutes: int = 15
+    # The doctor ticks the telemedicine terms on the Video page (product review 3.8).
+    accept_terms: bool = False
 
 
 async def _practices(db, doctor_id: int) -> list[Practice]:
@@ -135,12 +137,36 @@ async def update_me(body: DoctorUpdateIn, doctor: CurrentDoctor, db: DB):
     return await me(doctor, db)
 
 
+@router.get("/video")
+async def video_status(doctor: CurrentDoctor, db: DB):
+    """What the Video page needs (product review 3.8): whether video is switched on for
+    the platform, whether this doctor has accepted the telemedicine terms, and their
+    video practice if any."""
+    practice = next((p for p in await _practices(db, doctor.id) if p.mode == ConsultMode.video), None)
+    return {
+        "available": features.enabled("video_consults"),
+        "terms_accepted": await consent.has(db, doctor.user_id, "doctor_telemedicine"),
+        "practice": {"id": practice.id, "fee": practice.fee, "is_active": practice.is_active}
+        if practice
+        else None,
+        "verified": doctor.verification_status.value == "verified",
+    }
+
+
 @router.post("/practices/video", status_code=201)
 async def add_video_practice(body: VideoPracticeIn, doctor: CurrentDoctor, db: DB):
     # No point letting a doctor publish video availability patients cannot book.
     features.require("video_consults")
     if any(p.mode == ConsultMode.video for p in await _practices(db, doctor.id)):
         raise HTTPException(409, "You already offer video consults")
+    # Product review 3.8: the Telemedicine Practice Guidelines put duties on the doctor
+    # (identify the patient, no recording, no Schedule X / NDPS by video). They are
+    # accepted explicitly, once, and the acceptance is kept with its terms version.
+    if not await consent.has(db, doctor.user_id, "doctor_telemedicine"):
+        if not body.accept_terms:
+            raise HTTPException(422, "Read and accept the telemedicine terms first")
+        await consent.grant(db, doctor.user_id, "doctor_telemedicine")
+        await audit(db, doctor.user_id, "doctor.telemedicine_terms", "doctor", doctor.id)
     p = Practice(
         doctor_id=doctor.id, mode=ConsultMode.video, fee=max(0, body.fee), slot_minutes=body.slot_minutes
     )
@@ -541,6 +567,11 @@ async def save_prescription(appointment_id: int, body: PrescriptionIn, doctor: C
     if a.status in (AppointmentStatus.cancelled, AppointmentStatus.no_show):
         raise HTTPException(409, "No prescription for a cancelled visit")
     data = body.model_dump()
+    # A save that doesn't mention vitals (an older open tab) leaves them as they are.
+    if "vitals" in body.model_fields_set:
+        data["vitals"] = body.vitals.model_dump(exclude_none=True) if body.vitals else {}
+    else:
+        data.pop("vitals")
     data["medicines"] = [m for m in data["medicines"] if m["name"].strip()]
     data["tests"] = [t.strip() for t in data["tests"] if t.strip()]
     rx = a.prescription
@@ -619,6 +650,41 @@ async def get_schedule(practice_id: int, doctor: CurrentDoctor, db: DB):
     }
 
 
+WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+async def _refuse_clash_elsewhere(db, doctor_id: int, practice_id: int, rules) -> None:
+    """A doctor can't be at two facilities at once (product review 3.9). The check
+    above covers one facility; this one compares with the doctor's sessions at their
+    other facilities and names the clash so it can be fixed.
+
+    Video hours are left out: the demo schedules run video alongside clinic hours, and
+    whether a doctor may take calls between clinic patients is part of the video work
+    (review 3.8). Video is switched off in production until then."""
+    others = list(
+        await db.scalars(
+            select(Practice)
+            .where(
+                Practice.doctor_id == doctor_id,
+                Practice.id != practice_id,
+                Practice.mode != ConsultMode.video,
+            )
+            .options(selectinload(Practice.rules), selectinload(Practice.clinic))
+        )
+    )
+    for r in rules:
+        for o in others:
+            for x in o.rules:
+                if x.weekday == r.weekday and r.start_time < x.end_time and x.start_time < r.end_time:
+                    where = o.clinic.name if o.clinic else "another facility"
+                    day = WEEKDAYS[r.weekday]
+                    raise HTTPException(
+                        422,
+                        f"{day} {r.start_time:%H:%M} to {r.end_time:%H:%M} overlaps your session at {where} "
+                        f"({day} {x.start_time:%H:%M} to {x.end_time:%H:%M}). Change one of them.",
+                    )
+
+
 @router.put("/practices/{practice_id}/schedule")
 async def put_schedule(practice_id: int, body: ScheduleIn, doctor: CurrentDoctor, db: DB):
     p = await _own_practice(db, doctor.id, practice_id)
@@ -632,6 +698,8 @@ async def put_schedule(practice_id: int, body: ScheduleIn, doctor: CurrentDoctor
         for a, b in pairwise(rules):
             if b.start_time < a.end_time:
                 raise HTTPException(422, "Two sessions on the same day overlap")
+    if p.mode != ConsultMode.video:
+        await _refuse_clash_elsewhere(db, doctor.id, p.id, body.rules)
     await db.execute(delete(ScheduleRule).where(ScheduleRule.practice_id == p.id))
     for r in body.rules:
         db.add(

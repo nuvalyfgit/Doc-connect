@@ -1,6 +1,7 @@
 import { Logo } from "@/components/ui";
 import { dayLabel } from "@/lib/format";
 import type { Appointment, Prescription } from "@/lib/types";
+import { vitalsLines } from "@/lib/vitals";
 
 /** Printable prescription. Uses the browser's "Save as PDF" for now. */
 export function PrescriptionSheet({ a, rx, doctorName, doctorTitle, regNo }: { a: Appointment; rx: Prescription; doctorName: string; doctorTitle?: string; regNo?: string }) {
@@ -23,6 +24,16 @@ export function PrescriptionSheet({ a, rx, doctorName, doctorTitle, regNo }: { a
         <div><div className="eyebrow text-ink-3">Date</div><div className="font-bold">{dayLabel(a.visit_date, { relative: false })}</div></div>
         <div><div className="eyebrow text-ink-3">Consult</div><div className="font-bold">{a.mode === "video" ? "Video" : "In clinic"}</div></div>
       </div>
+      {vitalsLines(rx.vitals).length > 0 && (
+        <div className="border-b border-line px-6 py-4">
+          <div className="eyebrow text-ink-3">Vitals</div>
+          <dl className="mt-2 grid grid-cols-2 gap-x-6 gap-y-1.5 text-sm sm:grid-cols-4">
+            {vitalsLines(rx.vitals).map((l) => (
+              <div key={l.label}><dt className="text-xs text-ink-3">{l.label}</dt><dd className="num font-bold">{l.value}</dd></div>
+            ))}
+          </dl>
+        </div>
+      )}
       <div className="space-y-6 p-6">
         {rx.diagnosis && (
           <section>

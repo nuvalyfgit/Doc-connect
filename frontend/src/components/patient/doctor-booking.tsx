@@ -6,8 +6,9 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 import { ArrowRight, BellRing, Building2, MapPin, ShieldCheck, Video } from "lucide-react";
 import { OnTimeChip } from "@/components/patient/doctor-card";
+import { FamilyMemberForm } from "@/components/patient/family";
 import { useToast } from "@/components/providers";
-import { Avatar, cx, PageLoader, Spinner, Stars, Token } from "@/components/ui";
+import { Avatar, cx, Modal, PageLoader, Spinner, Stars, Token } from "@/components/ui";
 import { api, ApiError, post } from "@/lib/api";
 import { dayLabel, rupees, shortDay, slotPeriod, time12 } from "@/lib/format";
 import { useMe } from "@/lib/session";
@@ -28,6 +29,19 @@ export function DoctorBooking({ lookup, via = "marketplace", standalone = false 
   const [slot, setSlot] = useState<Slot | null>(null);
   const [profileId, setProfileId] = useState<number | null>(null);
   const [reason, setReason] = useState("");
+  const [addingMember, setAddingMember] = useState(false);
+
+  // Keep the chosen clinic and slot in the address bar (without a navigation or a history
+  // entry), so any way out to sign in or sign up, including the header's buttons, brings
+  // the patient back to this exact slot (product review 2.8). The effects below already
+  // read ?practice= and ?slot= on arrival.
+  function remember(practice: number | null, slotStart: string | null) {
+    const q = new URLSearchParams(window.location.search);
+    if (practice) q.set("practice", String(practice)); else q.delete("practice");
+    if (slotStart) q.set("slot", slotStart); else q.delete("slot");
+    const qs = q.toString();
+    window.history.replaceState(null, "", `${window.location.pathname}${qs ? `?${qs}` : ""}`);
+  }
 
   useEffect(() => {
     if (d && practiceId === null) {
@@ -97,7 +111,7 @@ export function DoctorBooking({ lookup, via = "marketplace", standalone = false 
   const loginHref = `/login?next=${encodeURIComponent(`${selfPath}?practice=${practiceId ?? ""}${slot ? `&slot=${slot.start}` : ""}`)}`;
 
   return (
-    <div className="mx-auto grid max-w-7xl gap-10 px-4 pb-10 pt-10 sm:px-6 lg:grid-cols-[1fr_460px]">
+    <div className="mx-auto grid max-w-7xl gap-10 px-4 pb-10 pt-10 sm:px-6 lg:grid-cols-[1fr_520px] xl:grid-cols-[1fr_560px]">
       {/* ------------------------------------------------ profile */}
       <div>
         {!standalone && <Link href="/doctors" className="text-sm font-semibold text-ink-3 hover:text-ink">← All doctors</Link>}
@@ -176,16 +190,18 @@ export function DoctorBooking({ lookup, via = "marketplace", standalone = false 
       </div>
 
       {/* ------------------------------------------------ booking ticket */}
-      <aside className="drop-shadow-[8px_8px_0_var(--color-brand)] lg:sticky lg:top-20 lg:self-start">
+      {/* Product review 2.10: wider, bigger slots, and no tiny inner scroll. On a short
+          screen the whole ticket scrolls, so Confirm is always reachable. */}
+      <aside className="drop-shadow-[8px_8px_0_var(--color-brand)] lg:sticky lg:top-20 lg:max-h-[calc(100dvh-6rem)] lg:self-start lg:overflow-y-auto">
         <div className="ticket [--cut:58%]">
-          <div className="p-6">
-            <div className="eyebrow text-ink-3">Book a visit</div>
+          <div className="p-6 sm:p-7">
+            <h2 className="display text-2xl font-bold">Book a visit</h2>
             {d.practices.length > 1 && (
               <div className="mt-4 grid grid-cols-2 gap-1 rounded-2xl bg-mint-50 p-1">
                 {d.practices.map((p) => (
                   <button
                     key={p.id}
-                    onClick={() => { setPracticeId(p.id); setSlot(null); setDay(null); }}
+                    onClick={() => { setPracticeId(p.id); setSlot(null); setDay(null); remember(p.id, null); }}
                     className={cx("flex items-center justify-center gap-2 rounded-xl px-3 py-2.5 text-sm font-bold transition", p.id === practiceId ? "bg-white shadow-sm ring-1 ring-line" : "text-ink-3")}
                   >
                     {p.mode === "video" ? <Video className="size-4" /> : <Building2 className="size-4" />}
@@ -203,9 +219,9 @@ export function DoctorBooking({ lookup, via = "marketplace", standalone = false 
                   <button
                     key={x.date}
                     disabled={!free}
-                    onClick={() => { setDay(x.date); setSlot(null); }}
+                    onClick={() => { setDay(x.date); setSlot(null); remember(practiceId, null); }}
                     className={cx(
-                      "flex w-[4.4rem] shrink-0 flex-col items-center rounded-2xl border py-2.5 transition",
+                      "flex w-[4.75rem] shrink-0 flex-col items-center rounded-2xl border py-3 transition",
                       day === x.date ? "border-line bg-ink text-white" : free ? "border-line hover:border-brand" : "border-line opacity-40",
                     )}
                   >
@@ -217,19 +233,19 @@ export function DoctorBooking({ lookup, via = "marketplace", standalone = false 
               })}
             </div>
 
-            <div className="mt-5 max-h-56 space-y-4 overflow-y-auto pr-1">
+            <div className="mt-5 space-y-5 lg:max-h-96 lg:overflow-y-auto lg:pr-1">
               {slotsLoading && !slotData ? <div className="py-8 text-center"><Spinner /></div> : null}
               {Object.entries(grouped).map(([period, list]) => (
                 <div key={period}>
                   <div className="eyebrow mb-2 text-ink-3">{period}</div>
-                  <div className="grid grid-cols-4 gap-1.5">
+                  <div className="grid grid-cols-3 gap-2 min-[400px]:grid-cols-4">
                     {list.map((s) => (
                       <button
                         key={s.start}
                         disabled={!s.available}
-                        onClick={() => setSlot(s)}
+                        onClick={() => { setSlot(s); remember(practiceId, s.start); }}
                         className={cx(
-                          "num h-10 rounded-xl text-[13px] font-bold transition",
+                          "num h-12 rounded-xl text-sm font-bold transition",
                           slot?.start === s.start ? "bg-brand text-white ring-2 ring-brand ring-offset-2" : s.available ? "bg-mint-50 text-brand-700 hover:bg-mint-100" : "cursor-not-allowed bg-white text-ink-3/50 line-through ring-1 ring-line",
                         )}
                       >
@@ -267,8 +283,13 @@ export function DoctorBooking({ lookup, via = "marketplace", standalone = false 
               <div className="mt-5 space-y-3">
                 <label className="block">
                   <span className="label">Who is this for?</span>
-                  <select value={profileId ?? ""} onChange={(e) => setProfileId(Number(e.target.value))} className="field h-11">
+                  <select
+                    value={profileId ?? ""}
+                    onChange={(e) => (e.target.value === "add" ? setAddingMember(true) : setProfileId(Number(e.target.value)))}
+                    className="field h-11"
+                  >
                     {profiles?.map((p) => <option key={p.id} value={p.id}>{p.name}{p.relation !== "self" ? ` (${p.relation})` : " (you)"}</option>)}
+                    {(profiles?.length ?? 0) < 8 && <option value="add">+ Add a family member…</option>}
                   </select>
                 </label>
                 <label className="block">
@@ -285,6 +306,16 @@ export function DoctorBooking({ lookup, via = "marketplace", standalone = false 
                 Sign in to book <ArrowRight className="size-4" />
               </Link>
             )}
+            <Modal open={addingMember} onClose={() => setAddingMember(false)} title="Add a family member">
+              <FamilyMemberForm
+                onCancel={() => setAddingMember(false)}
+                onSaved={(p) => {
+                  setProfileId(p.id);
+                  setAddingMember(false);
+                  toast(`${p.name} added. This visit is for them.`);
+                }}
+              />
+            </Modal>
           </div>
         </div>
       </aside>

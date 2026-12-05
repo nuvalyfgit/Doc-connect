@@ -47,6 +47,12 @@ REGISTRY: tuple[Flag, ...] = (
     Flag("email", "Booking confirmations and reminders by email (not built yet).", "SMTP_* settings"),
     Flag("video_consults", "Offer video consultations to patients.", "100ms keys (otherwise test mode)"),
     Flag("waitlist", "Offer a freed slot to the waitlist."),
+    # Product review 4.1. Invitations go by email, so this needs SMTP_* in production.
+    Flag(
+        "reception_desk",
+        "Doctors can invite a receptionist to run their front desk (queue, walk-ins, arrivals).",
+        "SMTP_* settings (invitations are emailed)",
+    ),
     Flag("doctor_self_serve_onboarding", "Doctors can sign themselves up without an invite."),
 )
 

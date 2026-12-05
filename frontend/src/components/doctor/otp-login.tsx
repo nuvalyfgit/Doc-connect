@@ -4,7 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { ArrowRight, Smartphone } from "lucide-react";
-import { AuthForm, PortalLink } from "@/components/auth-form";
+import { AuthForm, CarryNextLink, PortalLink } from "@/components/auth-form";
 import { cx, Field, Spinner } from "@/components/ui";
 import { ApiError, post } from "@/lib/api";
 
@@ -161,7 +161,7 @@ export function PatientLoginSwitch() {
       endpoint="/api/auth/patient/login"
       footer={
         <div className="space-y-2">
-          <div>New here? <PortalLink href="/signup">Create an account</PortalLink></div>
+          <div>New here? <CarryNextLink href="/signup">Create an account</CarryNextLink></div>
           <div>Doctor? <PortalLink href="/doctor/login">Doctor sign in</PortalLink></div>
         </div>
       }

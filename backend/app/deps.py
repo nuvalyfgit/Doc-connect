@@ -20,12 +20,15 @@ from app.services import sessions
 
 settings = get_settings()
 
-Portal = Literal["patient", "doctor", "admin"]
+Portal = Literal["patient", "doctor", "admin", "desk"]
 
 PORTAL_ROLES: dict[str, set[Role]] = {
     "patient": {Role.patient},
     "doctor": {Role.doctor},
     "admin": {Role.clinic_admin, Role.super_admin},
+    # Product review 4.1: receptionists sign in to their own portal, so a desk session
+    # can never reach a doctor endpoint (prescriptions, history, schedule).
+    "desk": {Role.receptionist},
 }
 
 

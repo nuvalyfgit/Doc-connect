@@ -6,6 +6,7 @@ clinic_admin sees only their own clinic: its doctors, bookings and patients.
 
 from collections import defaultdict
 from datetime import date, timedelta
+from types import SimpleNamespace
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException
@@ -202,20 +203,35 @@ async def overview(user: AdminUser, db: DB):
 QUEUES = ("review", "needs_docs", "appeals", "recheck", "verified", "rejected", "suspended", "onboarding")
 
 
+def _reaches_doctor(w: Workplace, doctor_user: User) -> bool:
+    """True when a facility's reception contact is the doctor's own phone or email, so
+    the doctor could have confirmed themselves at gate III (product review 3.10). New
+    workplaces are refused this at onboarding; this flags any saved before that rule."""
+    email = (w.reception_email or "").lower()
+    if email and email == (doctor_user.email or "").lower():
+        return True
+    own = "".join(c for c in (doctor_user.phone or "") if c.isdigit())[-10:]
+    return bool(own and w.reception_phone and w.reception_phone[-10:] == own)
+
+
 async def _pending_breakdown(db, user: User) -> tuple[int, int]:
     """Doctors not yet visible to patients, split into (waiting on an admin, waiting on
     someone else). Uses _queue_of, so the first number is exactly the "To review" tab."""
-    stmt = select(Doctor).where(Doctor.verification_status == VerificationStatus.pending)
+    # One query, not two: the overview is polled every 30 seconds and is held to a handful
+    # of queries (test_admin_overview). _queue_of only asks whether any facility is in
+    # review, so that is all that is fetched per doctor.
+    facility_in_review = (
+        select(Workplace.id)
+        .where(Workplace.doctor_id == Doctor.id, Workplace.status == WorkplaceStatus.in_review)
+        .exists()
+    )
+    stmt = select(Doctor, facility_in_review).where(Doctor.verification_status == VerificationStatus.pending)
     if not _is_super(user):
         stmt = stmt.where(Doctor.id.in_(_clinic_doctor_ids(user.clinic_id)))
-    pending = list(await db.scalars(stmt))
-    if not pending:
-        return 0, 0
-    wps: dict[int, list] = {}
-    for w in await db.scalars(select(Workplace).where(Workplace.doctor_id.in_([d.id for d in pending]))):
-        wps.setdefault(w.doctor_id, []).append(w)
+    pending = (await db.execute(stmt)).all()
     now = now_local()
-    review = sum(1 for d in pending if "review" in _queue_of(d, wps.get(d.id, []), now))
+    in_review = [SimpleNamespace(status=WorkplaceStatus.in_review)]
+    review = sum(1 for d, flagged in pending if "review" in _queue_of(d, in_review if flagged else [], now))
     return review, len(pending) - review
 
 
@@ -321,7 +337,10 @@ async def list_doctors(user: AdminUser, db: DB, queue: str = "", q: str = ""):
                 "upcoming_bookings": upcoming,
                 "rohini_lookup": v.ROHINI_LOOKUP,
                 "documents": [v.doc_out(x) for x in docs.get(d.id, []) if x.workplace_id is None],
-                "workplaces": [workplace_out(w, docs.get(d.id, [])) for w in wps.get(d.id, [])],
+                "workplaces": [
+                    {**workplace_out(w, docs.get(d.id, [])), "contact_is_doctors": _reaches_doctor(w, d.user)}
+                    for w in wps.get(d.id, [])
+                ],
                 "practices": [practice_out(p) for p in d.practices],
             }
         )

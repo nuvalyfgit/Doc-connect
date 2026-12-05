@@ -11,6 +11,7 @@ import { PrescriptionSheet } from "@/components/prescription-sheet";
 import { JoinVideoButton } from "@/components/video-call";
 import { api, ApiError, post } from "@/lib/api";
 import { dayLabel, localDate, minutesUntil, rupees, time12 } from "@/lib/format";
+import { haversineKm, travelMinutes } from "@/lib/geo";
 import { useMe } from "@/lib/session";
 import type { Appointment } from "@/lib/types";
 
@@ -209,12 +210,15 @@ function Detail() {
                     </div>
                     <div className="flex items-center gap-1 rounded-full bg-mint-50 p-1">
                       <span className="px-2 text-xs font-semibold text-ink-3">I&apos;m</span>
-                      {TRAVEL.map((t) => (
+                      {[...new Set([...TRAVEL, travel])].sort((x, y) => x - y).map((t) => (
                         <button key={t} onClick={() => setTravel(t)} className={cx("num rounded-full px-2.5 py-1 text-xs font-bold", travel === t ? "bg-ink text-white" : "text-ink-2")}>{t}m</button>
                       ))}
                       <span className="px-2 text-xs font-semibold text-ink-3">away</span>
                     </div>
                   </div>
+                  {a.clinic?.latitude != null && a.clinic.longitude != null && (
+                    <TravelEstimate clinic={{ lat: a.clinic.latitude, lng: a.clinic.longitude }} onEstimate={setTravel} />
+                  )}
                 </div>
               )}
 
@@ -344,6 +348,43 @@ function VideoPanel({ a, onCancel, cancelling }: { a: Appointment; onCancel: () 
       ) : (
         <p className="mt-4 text-sm text-ink-2">The room opens at <b>{time12(v.opens_at)}</b>, 10 minutes before your time. Use a phone or laptop with a camera, in a quiet place.</p>
       )}
+    </div>
+  );
+}
+
+/**
+ * "How far am I?" from the browser's location (product review 2.1, the free option):
+ * straight-line distance with a road factor at city speed. The position stays in the
+ * browser; nothing is sent to our servers or to anyone else.
+ */
+function TravelEstimate({ clinic, onEstimate }: { clinic: { lat: number; lng: number }; onEstimate: (minutes: number) => void }) {
+  const [state, setState] = useState<{ busy?: boolean; km?: number; minutes?: number; err?: string }>({});
+  const estimate = () => {
+    if (!("geolocation" in navigator)) return setState({ err: "This browser can't share its location." });
+    setState({ busy: true });
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const km = haversineKm({ lat: pos.coords.latitude, lng: pos.coords.longitude }, clinic);
+        const minutes = travelMinutes(km);
+        onEstimate(minutes);
+        setState({ km, minutes });
+      },
+      (e) => setState({ err: e.code === e.PERMISSION_DENIED ? "Location permission was refused. Pick your travel time above instead." : "Couldn't get your location. Pick your travel time above instead." }),
+      { enableHighAccuracy: false, timeout: 10_000, maximumAge: 300_000 },
+    );
+  };
+  return (
+    <div className="mt-4 flex flex-wrap items-center gap-3 border-t border-line pt-4 text-sm">
+      <button onClick={estimate} disabled={state.busy} className="btn btn-ghost btn-sm">
+        {state.busy ? <Spinner /> : <MapPin className="size-4" />} Estimate from my location
+      </button>
+      {state.km !== undefined && (
+        <span className="text-ink-2">
+          About <b className="num">{state.km < 10 ? state.km.toFixed(1) : Math.round(state.km)} km</b> away in a straight line, so allow about <b className="num">{state.minutes} min</b>. A rough guide: check traffic before you leave.
+        </span>
+      )}
+      {state.err && <span className="text-warn">{state.err}</span>}
+      {!state.km && !state.err && <span className="text-xs text-ink-3">Your location stays on this device.</span>}
     </div>
   );
 }

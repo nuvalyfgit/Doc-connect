@@ -126,6 +126,10 @@ services:
       SMTP_USER: "${SMTP_USER:-}"
       SMTP_PASSWORD: "${SMTP_PASSWORD:-}"
       SMTP_FROM: "${SMTP_FROM:-}"
+      # Optional: "Continue with Google" for patients. Off until both are set.
+      GOOGLE_CLIENT_ID: "${GOOGLE_CLIENT_ID:-}"
+      GOOGLE_CLIENT_SECRET: "${GOOGLE_CLIENT_SECRET:-}"
+      GOOGLE_REDIRECT_URI: "${GOOGLE_REDIRECT_URI:-}"
       # Shared rate-limit counters (tasks P0-08, P0-29).
       REDIS_URL: "redis://:${REDIS_PASSWORD:-devredis}@redis:6379/0"
     # The same db/deploy.sh production runs, so the two cannot drift: migrations, then

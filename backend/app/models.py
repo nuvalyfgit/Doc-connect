@@ -37,6 +37,9 @@ class Role(str, enum.Enum):
     doctor = "doctor"
     clinic_admin = "clinic_admin"
     super_admin = "super_admin"
+    # Front desk for one or more doctors (product review 4.1): today's line, walk-ins,
+    # arrivals. Never prescriptions or history. Behind the `reception_desk` flag.
+    receptionist = "receptionist"
 
 
 class VerificationStatus(str, enum.Enum):
@@ -388,6 +391,9 @@ class Prescription(TimestampMixin, Base):
     tests: Mapped[list[str]] = mapped_column(JSON, default=list)
     advice: Mapped[str] = mapped_column(Text, default="")
     follow_up_date: Mapped[date | None] = mapped_column(Date)
+    # Recorded at this visit (product review 3.6): see schemas.VitalsIn for the keys.
+    # Part of the prescription so they are drafted, shared, versioned and printed with it.
+    vitals: Mapped[dict | None] = mapped_column(JSON)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
 
     appointment: Mapped[Appointment] = relationship(back_populates="prescription")
@@ -725,3 +731,25 @@ class EmailCode(Base):
     last_sent_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
     expires_at: Mapped[datetime] = mapped_column(DateTime)
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class DeskMember(Base):
+    """A receptionist who runs a doctor's front desk (product review 4.1).
+
+    The doctor invites by email; the row holds the invitation until it is accepted, and
+    the link between the two afterwards. One receptionist can work several doctors' desks
+    (a row each). Revoking keeps the row, for the record, and ends access at once: every
+    desk request checks for a live row. Only the invitation token's hash is stored.
+    """
+
+    __tablename__ = "desk_members"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    doctor_id: Mapped[int] = mapped_column(ForeignKey("doctors.id", ondelete="CASCADE"), index=True)
+    email: Mapped[str] = mapped_column(String(255), index=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    token_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
+    invited_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime)
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime)

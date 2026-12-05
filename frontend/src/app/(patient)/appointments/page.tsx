@@ -1,6 +1,6 @@
 "use client";
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import Link from "next/link";
 import { useState } from "react";
 import { ArrowRight, BellRing, Building2, FileText, Video } from "lucide-react";
@@ -11,20 +11,31 @@ import { useMe } from "@/lib/session";
 import type { Appointment } from "@/lib/types";
 
 const ACTIVE = ["confirmed", "checked_in", "in_consult"];
+const PAGE = 20;
 
 export default function MyAppointments() {
   const { data: me } = useMe("patient", { required: true });
   const [tab, setTab] = useState<"upcoming" | "past">("upcoming");
-  const { data, isLoading } = useQuery({
-    queryKey: ["my-appointments"],
-    queryFn: () => api<Appointment[]>("/api/patient/appointments"),
+  // Product review 2.4: only the upcoming visits load on arrival; the history loads
+  // when its tab is opened, a page at a time.
+  const up = useQuery({
+    queryKey: ["my-appointments", "upcoming"],
+    queryFn: () => api<Appointment[]>("/api/patient/appointments?scope=upcoming"),
     enabled: !!me,
+  });
+  const hist = useInfiniteQuery({
+    queryKey: ["my-appointments", "past"],
+    queryFn: ({ pageParam }) => api<Appointment[]>(`/api/patient/appointments?scope=past&limit=${PAGE}&offset=${pageParam}`),
+    initialPageParam: 0,
+    getNextPageParam: (last, all) => (last.length === PAGE ? all.length * PAGE : undefined),
+    enabled: !!me && tab === "past",
   });
 
   const today = todayIso();
-  const upcoming = (data ?? []).filter((a) => ACTIVE.includes(a.status) && a.visit_date >= today).sort((a, b) => (a.start_at ?? "").localeCompare(b.start_at ?? ""));
-  const past = (data ?? []).filter((a) => !upcoming.includes(a));
+  const upcoming = [...(up.data ?? [])].sort((a, b) => (a.visit_date + (a.start_at ?? "")).localeCompare(b.visit_date + (b.start_at ?? "")));
+  const past = hist.data?.pages.flat() ?? [];
   const list = tab === "upcoming" ? upcoming : past;
+  const isLoading = tab === "upcoming" ? up.isLoading : hist.isLoading;
   const next = upcoming[0];
 
   return (
@@ -57,7 +68,7 @@ export default function MyAppointments() {
       <div className="mt-10 flex gap-6 border-b border-line">
         {(["upcoming", "past"] as const).map((t) => (
           <button key={t} onClick={() => setTab(t)} className={cx("-mb-px border-b-2 pb-3 text-sm font-bold capitalize", tab === t ? "border-line text-ink" : "border-transparent text-ink-3")}>
-            {t} <span className="num ml-1 text-ink-3">{t === "upcoming" ? upcoming.length : past.length}</span>
+            {t} <span className="num ml-1 text-ink-3">{t === "upcoming" ? (up.data ? upcoming.length : "") : hist.data ? `${past.length}${hist.hasNextPage ? "+" : ""}` : ""}</span>
           </button>
         ))}
       </div>
@@ -71,7 +82,7 @@ export default function MyAppointments() {
               key={a.id}
               href={`/appointments/${a.id}`}
               className="group grid animate-rise grid-cols-[auto_1fr] items-center gap-5 rounded-xl border border-line bg-white p-4 transition hover:border-brand sm:grid-cols-[auto_1fr_auto] sm:p-5"
-              style={{ animationDelay: `${i * 40}ms` }}
+              style={{ animationDelay: `${Math.min(i, 8) * 40}ms` }}
             >
               <div className={cx("grid h-20 w-20 place-items-center rounded-2xl", ACTIVE.includes(a.status) ? "bg-brand text-white" : "bg-mint-50 text-ink-2")}>
                 <div className="text-center">
@@ -103,6 +114,11 @@ export default function MyAppointments() {
             body={tab === "upcoming" ? "Find a doctor and pick a slot. Your live ticket shows up here." : "Completed visits and prescriptions will live here."}
             action={<Link href="/doctors" className="btn btn-primary">Find a doctor</Link>}
           />
+        )}
+        {tab === "past" && hist.hasNextPage && (
+          <button onClick={() => hist.fetchNextPage()} disabled={hist.isFetchingNextPage} className="btn btn-ghost w-full">
+            {hist.isFetchingNextPage ? "Loading…" : "Show older visits"}
+          </button>
         )}
       </div>
     </div>

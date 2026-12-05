@@ -7,7 +7,9 @@ from app.models import Consent
 from app.services.clock import now_local
 
 VERSION = "2026-11"  # bump when the consent text changes
-PURPOSES = ("care", "notifications", "emr_sync", "telemedicine", "doctor_terms")
+# doctor_telemedicine: a doctor accepting the telemedicine duties before offering video
+# (product review 3.8). telemedicine (no prefix) is the patient's consent to a video visit.
+PURPOSES = ("care", "notifications", "emr_sync", "telemedicine", "doctor_terms", "doctor_telemedicine")
 
 
 async def has(db: AsyncSession, user_id: int, purpose: str) -> bool:

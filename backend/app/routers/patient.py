@@ -1,8 +1,10 @@
 import secrets
 import string
+from datetime import datetime, timedelta
+from typing import Literal
 
-from fastapi import APIRouter, HTTPException, status
-from sqlalchemy import select
+from fastapi import APIRouter, HTTPException, Query, status
+from sqlalchemy import and_, not_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
 
@@ -20,6 +22,7 @@ from app.models import (
     PrescriptionVersion,
     QueueSession,
     Review,
+    User,
     VerificationStatus,
     WaitlistEntry,
     WaitlistStatus,
@@ -83,13 +86,57 @@ async def list_profiles(user: PatientUser, db: DB):
 
 @router.post("/profiles", status_code=201)
 async def add_profile(body: ProfileIn, user: PatientUser, db: DB):
+    if body.relation == "self":
+        # Every account already has exactly one "self" profile, made at sign-up.
+        raise HTTPException(422, "Pick how they're related to you")
     count = len(list(await db.scalars(select(PatientProfile.id).where(PatientProfile.user_id == user.id))))
     if count >= 8:
         raise HTTPException(422, "You can add up to 8 family members")
     p = PatientProfile(user_id=user.id, **body.model_dump())
     db.add(p)
+    await audit(db, user.id, "profile.added", "patient_profile", None, {"relation": body.relation})
     await db.commit()
     return profile_out(p)
+
+
+async def _own_profile(db, user_id: int, profile_id: int) -> PatientProfile:
+    p = await db.scalar(
+        select(PatientProfile).where(PatientProfile.id == profile_id, PatientProfile.user_id == user_id)
+    )
+    if not p:
+        raise HTTPException(404, "Family member not found")
+    return p
+
+
+@router.put("/profiles/{profile_id}")
+async def update_profile(profile_id: int, body: ProfileIn, user: PatientUser, db: DB):
+    """Correct a family member's details (product review 2.7)."""
+    p = await _own_profile(db, user.id, profile_id)
+    if (p.relation == "self") != (body.relation == "self"):
+        raise HTTPException(422, "Your own profile stays yours; add someone else as a new family member")
+    p.name = body.name
+    p.relation = body.relation
+    p.gender = body.gender
+    p.date_of_birth = body.date_of_birth
+    await audit(db, user.id, "profile.updated", "patient_profile", p.id)
+    await db.commit()
+    return profile_out(p)
+
+
+@router.delete("/profiles/{profile_id}", status_code=204)
+async def remove_profile(profile_id: int, user: PatientUser, db: DB):
+    """Remove a family member who has no visits on record. Visits are medical records
+    the clinic must keep, so a member with any is kept too."""
+    p = await _own_profile(db, user.id, profile_id)
+    if p.relation == "self":
+        raise HTTPException(422, "You can't remove yourself")
+    if await db.scalar(select(Appointment.id).where(Appointment.patient_profile_id == p.id).limit(1)):
+        raise HTTPException(
+            409, f"{p.name} has visits on record, which the clinic must keep, so they can't be removed."
+        )
+    await audit(db, user.id, "profile.removed", "patient_profile", p.id)
+    await db.delete(p)
+    await db.commit()
 
 
 async def _own_appointment(db, user_id: int, appointment_id: int) -> Appointment:
@@ -103,6 +150,54 @@ async def _own_appointment(db, user_id: int, appointment_id: int) -> Appointment
     if not a:
         raise HTTPException(404, "Appointment not found")
     return a
+
+
+# Between two in-person visits at different places, time to get from one to the other.
+TRAVEL_GAP = timedelta(minutes=30)
+
+
+async def _refuse_overlap(
+    db, profile: PatientProfile, practice: Practice, start: datetime, end: datetime
+) -> None:
+    """One person can't be in two consultations at once (product review 2.11).
+
+    Same person only: a parent may book their child and themselves for the same time.
+    Two in-person visits at different places also need TRAVEL_GAP between them; a video
+    call needs no travel, so only a real overlap counts there.
+    """
+    rows = (
+        await db.execute(
+            select(Appointment, Practice.clinic_id, User.full_name)
+            .join(Practice, Practice.id == Appointment.practice_id)
+            .join(Doctor, Doctor.id == Appointment.doctor_id)
+            .join(User, User.id == Doctor.user_id)
+            .where(
+                Appointment.patient_profile_id == profile.id,
+                Appointment.status.in_(ACTIVE_STATUSES),
+                Appointment.start_at < end + TRAVEL_GAP,
+                Appointment.end_at > start - TRAVEL_GAP,
+            )
+        )
+    ).all()
+    for other, clinic_id, doctor_name in rows:
+        travel = (
+            practice.mode != ConsultMode.video
+            and other.mode != ConsultMode.video
+            and clinic_id != practice.clinic_id
+        )
+        gap = TRAVEL_GAP if travel else timedelta(0)
+        if other.start_at < end + gap and other.end_at > start - gap:
+            when = other.start_at.strftime("%I:%M %p").lstrip("0")
+            who = "You already have" if profile.relation == "self" else f"{profile.name} already has"
+            why = (
+                ""
+                if other.start_at < end and other.end_at > start
+                else ", too close to get from one to the other"
+            )
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                f"{who} a visit with {doctor_name} at {when} that day{why}. Pick another time.",
+            )
 
 
 @router.post("/appointments", status_code=201)
@@ -150,6 +245,8 @@ async def book(body: BookIn, user: PatientUser, db: DB):
         raise HTTPException(
             status.HTTP_409_CONFLICT, f"{profile.name} already has a booking with this doctor that day"
         )
+
+    await _refuse_overlap(db, profile, practice, slot.start, slot.end)
 
     channel = BookingChannel(body.via)
     appt = Appointment(
@@ -219,15 +316,36 @@ async def book(body: BookIn, user: PatientUser, db: DB):
 
 
 @router.get("/appointments")
-async def my_appointments(user: PatientUser, db: DB):
-    rows = await db.scalars(
+async def my_appointments(
+    user: PatientUser,
+    db: DB,
+    scope: Literal["all", "upcoming", "past"] = "all",
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=100_000),
+):
+    """The family's visits. `upcoming` is every active visit from today on, soonest
+    first; `past` is everything else, newest first, `limit` at a time. Product review
+    2.4: the visits page used to load the whole history on every sign-in (152 visits,
+    120 KB for the demo account) to show the few upcoming ones. No scope still returns
+    everything, for older clients."""
+    stmt = (
         select(Appointment)
         .join(PatientProfile, PatientProfile.id == Appointment.patient_profile_id)
         .where(PatientProfile.user_id == user.id)
         .options(*APPT_OPTS)
-        .order_by(Appointment.visit_date.desc(), Appointment.start_at.desc())
     )
-    return [appointment_out(a) for a in rows]
+    upcoming = and_(Appointment.status.in_(ACTIVE_STATUSES), Appointment.visit_date >= today_local())
+    if scope == "upcoming":
+        stmt = stmt.where(upcoming).order_by(Appointment.visit_date, Appointment.start_at, Appointment.id)
+    else:
+        if scope == "past":
+            stmt = stmt.where(not_(upcoming))
+        stmt = stmt.order_by(
+            Appointment.visit_date.desc(), Appointment.start_at.desc(), Appointment.id.desc()
+        )
+        if scope == "past":
+            stmt = stmt.offset(offset).limit(limit)
+    return [appointment_out(a) for a in await db.scalars(stmt)]
 
 
 @router.get("/appointments/{appointment_id}")

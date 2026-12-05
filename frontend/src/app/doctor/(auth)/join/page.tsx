@@ -15,9 +15,15 @@ export default function DoctorJoin() {
         title={<>Bring your clinic online.</>}
         subtitle="Create your account with your email. We check your medical registration before patients can book you, usually within a working day."
         endpoint="/api/auth/doctor/join"
-        passwordHint="At least 12 characters. Mix three of: lowercase, uppercase, numbers, symbols, or use 16+."
-        passwordMinLength={12}
-        footer={<>Already registered? <PortalLink href="/doctor/login">Sign in</PortalLink></>}
+        footer={
+          <div className="space-y-2">
+            <div>Already registered? <PortalLink href="/doctor/login">Sign in</PortalLink></div>
+            <div className="text-xs">
+              By creating an account you agree to the <PortalLink href="/legal/doctor-terms">doctor terms</PortalLink> and{" "}
+              <PortalLink href="/legal/privacy">privacy notice</PortalLink>.
+            </div>
+          </div>
+        }
       />
     </Suspense>
   );

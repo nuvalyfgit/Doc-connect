@@ -14,6 +14,7 @@ import { api, ApiError, post, put } from "@/lib/api";
 import { dayLabel, time12 } from "@/lib/format";
 import { useMe } from "@/lib/session";
 import type { Appointment, Prescription } from "@/lib/types";
+import { bmiOf, BP_LIMITS, VITAL_FIELDS, vitalsFromForm, vitalsLines, type SugarTiming, type VitalKey, type Vitals } from "@/lib/vitals";
 
 type Med = Prescription["medicines"][number];
 const EMPTY_MED: Med = { name: "", dosage: "", frequency: "", duration: "", notes: "" };
@@ -31,6 +32,8 @@ export default function Consult() {
   const [tests, setTests] = useState("");
   const [advice, setAdvice] = useState("");
   const [followUp, setFollowUp] = useState("");
+  const [vitals, setVitals] = useState<Partial<Record<VitalKey, string>>>({});
+  const [sugarTiming, setSugarTiming] = useState<SugarTiming | "">("");
   const [preview, setPreview] = useState(false);
 
   // Fill the form once per visit, so autosave refreshes never overwrite what's being typed.
@@ -44,11 +47,15 @@ export default function Consult() {
     setTests(rx?.tests.join(", ") ?? "");
     setAdvice(rx?.advice ?? "");
     setFollowUp(rx?.follow_up_date ?? "");
+    const v = rx?.vitals ?? {};
+    setVitals(Object.fromEntries(Object.entries(v).filter(([k]) => k !== "bmi" && k !== "sugar_timing").map(([k, x]) => [k, String(x)])));
+    setSugarTiming(v.sugar_timing ?? "");
   }, [a, id]);
 
   const body = () => ({
     diagnosis, advice, medicines: meds.filter((m) => m.name.trim()),
     tests: tests.split(",").map((t) => t.trim()).filter(Boolean), follow_up_date: followUp || null,
+    vitals: vitalsFromForm(vitals, sugarTiming),
   });
   const setRx = (rx: Prescription) => qc.setQueryData<Appointment>(["doctor-appt", id], (old) => (old ? { ...old, prescription: rx } : old));
   const autosave = useMutation({
@@ -82,7 +89,8 @@ export default function Consult() {
 
   if (isLoading || !a) return <PageLoader />;
   const setMed = (i: number, patch: Partial<Med>) => setMeds((m) => m.map((x, j) => (j === i ? { ...x, ...patch } : x)));
-  const draft: Prescription = { diagnosis, medicines: meds.filter((m) => m.name.trim()), tests: tests.split(",").map((t) => t.trim()).filter(Boolean), advice, follow_up_date: followUp || null, updated_at: null };
+  const draftVitals: Vitals = vitalsFromForm(vitals, sugarTiming);
+  const draft: Prescription = { diagnosis, medicines: meds.filter((m) => m.name.trim()), tests: tests.split(",").map((t) => t.trim()).filter(Boolean), advice, follow_up_date: followUp || null, updated_at: null, vitals: draftVitals };
   const editable = !["cancelled", "no_show"].includes(a.status);
 
   return (
@@ -115,7 +123,13 @@ export default function Consult() {
             </div>
           ) : (
             <div className="space-y-5 rounded-2xl border border-line bg-white p-6">
+              {a.mode === "video" && (
+                <div className="rounded-2xl bg-[#fffbeb] p-4 text-sm text-warn">
+                  <b>Video consultation.</b> Don&apos;t prescribe Schedule X drugs or anything under the NDPS Act. List B medicines only as a follow-up after an in-person visit. No recording.
+                </div>
+              )}
               {a.reason && <div className="rounded-2xl bg-mint-50 p-4 text-sm"><span className="eyebrow text-brand">Patient says</span><div className="mt-1 font-semibold">{a.reason}</div></div>}
+              <VitalsEditor values={vitals} timing={sugarTiming} disabled={!editable} onChange={(k, v) => setVitals((x) => ({ ...x, [k]: v }))} onTiming={setSugarTiming} />
               <label className="block">
                 <span className="label">Diagnosis</span>
                 <input disabled={!editable} value={diagnosis} onChange={(e) => setDiagnosis(e.target.value)} className="field display text-lg font-bold" placeholder="e.g. Contact dermatitis" />
@@ -176,7 +190,7 @@ export default function Consult() {
             </div>
           </div>
           <div className="rounded-xl border border-line bg-white p-5">
-            <div className="eyebrow text-ink-3">History with you</div>
+            <div className="eyebrow text-ink-3">Patient history</div>
             {a.history?.length ? (
               <ol className="mt-3 space-y-3">
                 {a.history.map((h) => (
@@ -184,17 +198,82 @@ export default function Consult() {
                     <Link href={`/doctor/appointments/${h.id}`} className="block rounded-2xl bg-mint-50 p-3 hover:bg-mint-100">
                       <div className="text-sm font-bold">{dayLabel(h.visit_date)}</div>
                       <div className="text-xs text-ink-2">{h.prescription?.diagnosis || h.reason || "No notes"}</div>
+                      {vitalsLines(h.prescription?.vitals).length > 0 && (
+                        <div className="num mt-1 text-[11px] text-ink-3">{vitalsLines(h.prescription?.vitals).slice(0, 3).map((l) => `${l.label} ${l.value}`).join(" · ")}</div>
+                      )}
                     </Link>
                   </li>
                 ))}
               </ol>
             ) : (
-              <p className="mt-2 text-sm text-ink-3">First visit with you.</p>
+              <p className="mt-2 text-sm text-ink-3"><span className="font-semibold text-ink-2">First-time consultation with you.</span> No earlier visits with you on record.</p>
             )}
           </div>
           <Link href="/doctor" className="btn btn-ghost w-full">← Back to queue</Link>
         </aside>
       </div>
     </DoctorPage>
+  );
+}
+
+/**
+ * Vitals for this visit (product review 3.6). All optional; the limits match the
+ * server's, so the browser flags an impossible number before it is saved.
+ */
+function VitalsEditor({ values, timing, disabled, onChange, onTiming }: {
+  values: Partial<Record<VitalKey | "bp_systolic" | "bp_diastolic", string>>;
+  timing: SugarTiming | "";
+  disabled: boolean;
+  onChange: (k: VitalKey, v: string) => void;
+  onTiming: (t: SugarTiming | "") => void;
+}) {
+  const bmi = bmiOf(Number(values.weight_kg) || null, Number(values.height_cm) || null);
+  const num = (k: VitalKey, min: number, max: number, step: number, label: string) => (
+    <input
+      disabled={disabled}
+      type="number"
+      inputMode="decimal"
+      min={min}
+      max={max}
+      step={step}
+      value={values[k] ?? ""}
+      onChange={(e) => onChange(k, e.target.value)}
+      aria-label={label}
+      className="field num h-10 invalid:ring-2 invalid:ring-danger/40"
+    />
+  );
+  return (
+    <fieldset className="rounded-2xl border border-line p-4">
+      <legend className="label px-1">Vitals <span className="font-normal text-ink-3">(optional)</span></legend>
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <label className="col-span-2 block sm:col-span-1">
+          <span className="text-xs font-semibold text-ink-3">BP (mmHg)</span>
+          <div className="mt-1 flex items-center gap-1">
+            {num("bp_systolic", BP_LIMITS.systolic[0], BP_LIMITS.systolic[1], 1, "Systolic")}
+            <span className="text-ink-3">/</span>
+            {num("bp_diastolic", BP_LIMITS.diastolic[0], BP_LIMITS.diastolic[1], 1, "Diastolic")}
+          </div>
+        </label>
+        {VITAL_FIELDS.map((f) => (
+          <label key={f.key} className="block">
+            <span className="text-xs font-semibold text-ink-3">{f.label} ({f.unit.replace(/^\//, "per ")})</span>
+            <div className="mt-1">{num(f.key, f.min, f.max, f.step, f.label)}</div>
+          </label>
+        ))}
+        <label className="block">
+          <span className="text-xs font-semibold text-ink-3">Sugar taken</span>
+          <select disabled={disabled || !values.blood_sugar} value={timing} onChange={(e) => onTiming(e.target.value as SugarTiming | "")} className="field mt-1 h-10">
+            <option value="">—</option>
+            <option value="fasting">Fasting</option>
+            <option value="random">Random</option>
+            <option value="post_meal">After a meal</option>
+          </select>
+        </label>
+        <div>
+          <span className="text-xs font-semibold text-ink-3">BMI</span>
+          <div className="num mt-1 flex h-10 items-center font-bold">{bmi ?? "—"}</div>
+        </div>
+      </div>
+    </fieldset>
   );
 }

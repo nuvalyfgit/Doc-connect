@@ -1,6 +1,7 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import Link from "next/link";
 import { useEffect, useState } from "react";
 import { Building2, CalendarOff, Copy, Plus, Trash2, Video, X } from "lucide-react";
 import { DoctorPage } from "@/components/doctor/shell";
@@ -37,11 +38,6 @@ export default function Schedule() {
     onError: onErr,
   });
   const rmBlock = useMutation({ mutationFn: (id: number) => del<Sched>(`/api/doctor/practices/${pid}/blocks/${id}`), onSuccess: (r) => qc.setQueryData(["schedule", pid], r) });
-  const addVideo = useMutation({
-    mutationFn: (f: number) => post<{ id: number }>("/api/doctor/practices/video", { fee: f, slot_minutes: 15 }),
-    onSuccess: (r) => { qc.invalidateQueries({ queryKey: ["doctor-me"] }); setPid(r.id); toast("Video consults added. Now set your hours."); },
-    onError: onErr,
-  });
 
   if (!me) return <PageLoader />;
   const hasVideo = me.practices.some((p) => p.mode === "video");
@@ -153,10 +149,8 @@ export default function Schedule() {
               <div className="rounded-2xl border border-dashed border-brand p-5">
                 <div className="flex items-center gap-2 font-bold"><Video className="size-4 text-brand" /> Offer video consults</div>
                 <p className="mt-1 text-sm text-ink-3">Same patients, from home. Follow-ups are the easy win.</p>
-                <form onSubmit={(e) => { e.preventDefault(); addVideo.mutate(Number(new FormData(e.currentTarget).get("fee"))); }} className="mt-3 flex gap-2">
-                  <input name="fee" type="number" min={0} required placeholder="Fee ₹" className="field num h-10" />
-                  <button className="btn btn-primary btn-sm">Add</button>
-                </form>
+                {/* Product review 3.8: switched on from the Video page, after the telemedicine terms. */}
+                <Link href="/doctor/video" className="btn btn-primary btn-sm mt-3">Set up video consults</Link>
               </div>
             )}
             <p className="px-2 text-xs text-ink-3">Current fee {rupees(s.practice.fee)} · existing bookings are never moved by schedule changes.</p>

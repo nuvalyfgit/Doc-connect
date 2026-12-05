@@ -295,6 +295,13 @@ _INVITE_ONLY = (
 )
 
 
+@router.get("/{portal}/password-policy")
+async def password_policy(portal: Portal):
+    """What a new password must be, for the sign-up form's hint and live check.
+    Doctors and administrators get the staff rule."""
+    return passwords.policy(staff=portal != "patient")
+
+
 @router.post("/patient/register", status_code=202, dependencies=[Depends(limit("register", 10, 3600))])
 async def register_patient(body: RegisterIn, db: DB):
     """Start a patient sign-up: checks the details and emails a code.

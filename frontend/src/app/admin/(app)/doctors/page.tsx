@@ -136,6 +136,11 @@ function DoctorsAdmin() {
                       <span className="ml-auto text-xs">II <StatusPill status={w.status === "verified" ? "verified" : w.status === "rejected" ? "rejected" : "pending"} label={w.status} /> III <StatusPill status={w.confirm_status === "approved" ? "verified" : ["declined", "expired"].includes(w.confirm_status) ? "rejected" : "pending"} label={w.confirm_status} /></span>
                     </div>
                     <div className="mt-1 text-xs text-ink-3">{w.clinic.address}, {w.district}, {w.state} {w.pincode} · reception {[w.reception_phone, w.reception_email].filter(Boolean).join(" · ")} · {rupees(w.practice.fee)}, {w.practice.rules.length} sessions</div>
+                    {w.contact_is_doctors && (
+                      <div className="mt-2 rounded-lg bg-[#fef2f2] px-3 py-2 text-xs font-semibold text-danger">
+                        The reception contact is the doctor&apos;s own phone or email, so the doctor may have confirmed themselves. Check with the facility directly before approving.
+                      </div>
+                    )}
                     <div className="mt-1 text-xs text-ink-2">
                       {w.ogd_hospital_id ? "Picked from the OGD hospital list: no facility check needed." : w.rohini_id ? <>ROHINI ID <b className="num">{w.rohini_id}</b> · <a href={d.rohini_lookup} target="_blank" rel="noreferrer" className="font-semibold text-brand">look it up</a></> : "Certificate review."}
                       {w.documents.map((x) => <a key={x.id} href={x.url ?? "#"} target="_blank" rel="noreferrer" className="ml-2 font-semibold text-brand">{DOC_LABEL[x.kind]}</a>)}

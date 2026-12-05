@@ -9,13 +9,22 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const replace = vi.fn();
+const toast = vi.fn();
+let search = "";
+let googleOn = false;
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ replace }),
-  useSearchParams: () => new URLSearchParams(""),
+  useSearchParams: () => new URLSearchParams(search),
 }));
+// The password policy is the server's; here it is the staff rule, as for a doctor.
 vi.mock("@tanstack/react-query", () => ({
   useQueryClient: () => ({ invalidateQueries: async () => undefined }),
+  useQuery: ({ enabled, queryKey }: { enabled?: boolean; queryKey: unknown[] }) =>
+    queryKey[0] === "google-signin"
+      ? { data: { enabled: googleOn } }
+      : { data: enabled === false ? undefined : { min_length: 12, passphrase_length: 16, classes_required: 3 } },
 }));
+vi.mock("@/components/providers", () => ({ useToast: () => toast }));
 
 import { AuthForm } from "./auth-form";
 
@@ -30,7 +39,10 @@ let host: HTMLDivElement;
 beforeEach(() => {
   calls = [];
   answers = [];
+  search = "";
+  googleOn = false;
   replace.mockReset();
+  toast.mockReset();
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
     calls.push({ url, body: JSON.parse(String(init.body ?? "{}")) });
     const a = answers.shift();
@@ -79,7 +91,7 @@ const input = (name: string) => host.querySelector<HTMLInputElement>(`input[name
 function renderJoin() {
   act(() =>
     root.render(
-      <AuthForm dark portal="doctor" mode="register" title="Join" subtitle="s" endpoint="/api/auth/doctor/join" passwordMinLength={12} />,
+      <AuthForm dark portal="doctor" mode="register" title="Join" subtitle="s" endpoint="/api/auth/doctor/join" />,
     ),
   );
   act(() => {
@@ -107,13 +119,79 @@ describe("AuthForm email code", () => {
     expect(input("code").value).toBe("123456"); // digits only
     expect(button.disabled).toBe(false);
 
-    answers.push({ status: 200, body: { user: {}, next: "/doctor/onboarding" } });
+    answers.push({ status: 200, body: { user: { full_name: "Dr. Kavya Iyer" }, next: "/doctor/onboarding" } });
     await submit();
     expect(calls[1]).toEqual({
       url: "/api/auth/doctor/email-code/verify",
       body: { verification_token: SENT.verification_token, code: "123456" },
     });
     expect(replace).toHaveBeenCalledWith("/doctor/onboarding");
+    expect(toast).toHaveBeenCalledWith("Account created. Welcome, Kavya!"); // review 2.6
+  });
+
+  it("states the server's password rule and ticks it off as you type (review 2.3)", () => {
+    act(() => root.render(<AuthForm portal="doctor" mode="register" title="Join" subtitle="s" endpoint="/api/auth/doctor/join" />));
+    expect(host.textContent).toContain("At least 12 characters");
+    expect(host.textContent).not.toContain("At least 8");
+    expect(input("password").minLength).toBe(12);
+    const ticked = () => host.querySelectorAll("li svg.lucide-check").length;
+    expect(ticked()).toBe(0);
+    act(() => type(input("password"), "Doctor-Passw0rd!"));
+    expect(ticked()).toBe(2);
+  });
+
+  it("offers Google to patients only once the server has it set up (review 2.5)", () => {
+    const google = () => host.querySelector<HTMLAnchorElement>('a[href^="/api/auth/patient/google/start"]');
+    act(() => root.render(<AuthForm portal="patient" mode="login" title="t" subtitle="s" endpoint="/api/auth/patient/login" />));
+    expect(google()).toBeNull();
+
+    googleOn = true;
+    search = "next=" + encodeURIComponent("/doctors/3?practice=4");
+    act(() => root.render(<AuthForm portal="patient" mode="register" title="t" subtitle="s" endpoint="/api/auth/patient/register" />));
+    expect(google()?.getAttribute("href")).toBe("/api/auth/patient/google/start?next=" + encodeURIComponent("/doctors/3?practice=4"));
+
+    act(() => root.render(<AuthForm portal="doctor" mode="login" title="t" subtitle="s" endpoint="/api/auth/doctor/login" />));
+    expect(google()).toBeNull();
+  });
+
+  it("says why a Google sign-in came back", () => {
+    search = "google=staff";
+    act(() => root.render(<AuthForm portal="patient" mode="login" title="t" subtitle="s" endpoint="/api/auth/patient/login" />));
+    expect(host.textContent).toContain("That email belongs to a doctor or admin account.");
+  });
+
+  it("shows and hides the password", () => {
+    act(() => root.render(<AuthForm portal="patient" mode="login" title="t" subtitle="s" endpoint="/api/auth/patient/login" />));
+    const eye = host.querySelector<HTMLButtonElement>('button[aria-label="Show password"]')!;
+    expect(input("password").type).toBe("password");
+    act(() => eye.click());
+    expect(input("password").type).toBe("text");
+    expect(host.querySelector('button[aria-label="Hide password"]')).not.toBeNull();
+  });
+
+  it("returns to the booking it came from, but never to another site (review 2.8)", async () => {
+    search = "next=" + encodeURIComponent("/doctors/3?practice=4&slot=2026-12-06T10:00:00");
+    act(() => root.render(<AuthForm portal="patient" mode="login" title="t" subtitle="s" endpoint="/api/auth/patient/login" />));
+    act(() => {
+      type(input("email"), "asha@example.com");
+      type(input("password"), "Patient-Passw0rd!x7");
+    });
+    answers.push({ status: 200, body: { user: { id: 1 } } });
+    await submit();
+    expect(replace).toHaveBeenCalledWith("/doctors/3?practice=4&slot=2026-12-06T10:00:00");
+
+    act(() => root.unmount());
+    root = createRoot(host);
+    replace.mockReset();
+    search = "next=" + encodeURIComponent("//evil.example/phish");
+    act(() => root.render(<AuthForm portal="patient" mode="login" title="t" subtitle="s" endpoint="/api/auth/patient/login" />));
+    act(() => {
+      type(input("email"), "asha@example.com");
+      type(input("password"), "Patient-Passw0rd!x7");
+    });
+    answers.push({ status: 200, body: { user: { id: 1 } } });
+    await submit();
+    expect(replace).toHaveBeenCalledWith("/appointments");
   });
 
   it("shows the server's reason when the code is wrong, and stays on the code screen", async () => {

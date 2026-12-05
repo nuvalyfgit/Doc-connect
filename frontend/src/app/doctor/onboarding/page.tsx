@@ -3,15 +3,17 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import Link from "next/link";
 import { useState } from "react";
-import { ArrowRight, Building2, Check, Clock3, FileUp, Hospital, Landmark, LogOut, Plus, Send, ShieldCheck, Trash2, X } from "lucide-react";
+import { ArrowRight, Building2, Check, Clock3, FileUp, Hospital, Landmark, LogOut, Pencil, Plus, Send, ShieldCheck, Trash2, X } from "lucide-react";
 import { useToast } from "@/components/providers";
 import { cx, Field, Logo, PageLoader, Spinner, StatusPill } from "@/components/ui";
 import { api, ApiError, del, post, put } from "@/lib/api";
 import { useLogout, useMe } from "@/lib/session";
 import type { Doc, Onboarding, Workplace, WorkplaceKind } from "@/lib/types";
+import { parseLatLng } from "@/lib/geo";
+import { gatePill, GATE_LABEL, LINK_LABEL, WEEKDAYS } from "@/lib/verification";
 
 const KEY = ["doctor-onboarding"];
-const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const DAYS = WEEKDAYS;
 const SLOTS = [5, 10, 15, 20, 30];
 type Options = { systems: { value: string; label: string; register: string; degree: string; councils: string[] }[]; states: string[] };
 const KINDS: { value: WorkplaceKind; title: string; body: string; icon: typeof Building2 }[] = [
@@ -19,9 +21,9 @@ const KINDS: { value: WorkplaceKind; title: string; body: string; icon: typeof B
   { value: "public_hospital", title: "Government hospital", body: "Pick it from the national hospital list", icon: Landmark },
   { value: "clinic", title: "Clinic", body: "Establishment certificate or trade/health licence", icon: Building2 },
 ];
-const GATE: Record<string, string> = { draft: "Not submitted", in_review: "In review", needs_info: "Needs a document", verified: "Verified", rejected: "Not approved", suspended: "Suspended" };
-const LINK: Record<string, string> = { not_sent: "Not sent", sent: "Link sent", approved: "Confirmed", declined: "Declined", expired: "Link expired" };
-const pill = (s: string) => (s === "verified" || s === "approved" ? "verified" : s === "rejected" || s === "declined" || s === "suspended" || s === "expired" ? "rejected" : "pending");
+const GATE = GATE_LABEL;
+const LINK = LINK_LABEL;
+const pill = gatePill;
 const err = (e: unknown) => (e instanceof ApiError ? e.message : "Something went wrong");
 
 function useSave<T>(fn: (b: T) => Promise<Onboarding>, ok: string) {
@@ -267,6 +269,7 @@ function Evidence({ s }: { s: Onboarding }) {
 
 function Facilities({ s, opts }: { s: Onboarding; opts: Options }) {
   const [adding, setAdding] = useState(false);
+  const [editing, setEditing] = useState<number | null>(null);
   const [kind, setKind] = useState<WorkplaceKind>("clinic");
   const [state, setState] = useState("Tamil Nadu");
   const [district, setDistrict] = useState("");
@@ -276,7 +279,7 @@ function Facilities({ s, opts }: { s: Onboarding; opts: Options }) {
     queryKey: ["ogd", q, state, district], enabled: kind === "public_hospital" && q.length >= 3 && !ogd,
     queryFn: () => api<{ id: number; name: string; address: string; district: string; pincode: string | null }[]>(`/api/facilities/ogd?q=${encodeURIComponent(q)}&state=${encodeURIComponent(state)}&district=${encodeURIComponent(district)}`),
   });
-  const add = useSave((b: object) => post<Onboarding>("/api/doctor/onboarding/workplaces", b), "Facility added. We've sent the confirmation link to its reception.");
+  const add = useSave((b: object) => post<Onboarding>("/api/doctor/onboarding/workplaces", b), "Facility added");
   const resend = useSave((id: number) => post<Onboarding>(`/api/doctor/onboarding/workplaces/${id}/resend`), "New link sent");
   const remove = useSave((id: number) => del<Onboarding>(`/api/doctor/onboarding/workplaces/${id}`), "Facility removed");
   const locked = s.profile.status === "suspended";
@@ -300,14 +303,24 @@ function Facilities({ s, opts }: { s: Onboarding; opts: Options }) {
                   <span className="text-xs text-ink-3">Facility <StatusPill status={pill(w.status)} label={GATE[w.status]} /></span>
                   <span className="text-xs text-ink-3">Reception <StatusPill status={pill(w.confirm_status)} label={LINK[w.confirm_status]} /></span>
                 </div>
+                {!locked && editing !== w.id && <button onClick={() => setEditing(w.id)} className="grid size-9 place-items-center rounded-lg text-ink-3 hover:text-brand" aria-label={`Edit ${w.clinic.name}`}><Pencil className="size-4" /></button>}
                 {!w.bookable && <button onClick={() => { if (window.confirm(`Remove ${w.clinic.name}?`)) remove.mutate(w.id); }} className="grid size-9 place-items-center rounded-lg text-ink-3 hover:text-danger" aria-label="Remove"><Trash2 className="size-4" /></button>}
               </div>
+              {editing === w.id && <FacilityEdit w={w} opts={opts} onDone={() => setEditing(null)} />}
               {w.note && <p className="mt-3 rounded-xl bg-[#fffbeb] px-3 py-2 text-sm text-warn">{w.note}</p>}
               <div className="mt-3 grid gap-2 sm:grid-cols-2">
                 {w.kind === "clinic" && <Upload kind="facility_cert" workplaceId={w.id} label="Establishment certificate or trade/health licence" have={docs.facility_cert} />}
                 {w.kind === "private_hospital" && !w.rohini_id && <Upload kind="facility_cert" workplaceId={w.id} label="Clinical establishment / nursing home certificate" have={docs.facility_cert} />}
                 {w.kind === "public_hospital" && !w.ogd_hospital_id && <Upload kind="letterhead" workplaceId={w.id} label="Hospital letterhead" have={docs.letterhead} />}
               </div>
+              {w.confirm_status === "sent" && w.link_channel === "email" && (
+                <p className="mt-3 text-xs text-ink-3">We emailed the confirmation link to {w.reception_email}. Ask them to check their inbox (and spam).</p>
+              )}
+              {w.confirm_status === "sent" && w.link_channel === "none" && (
+                <p className="mt-3 rounded-xl bg-[#fffbeb] px-3 py-2 text-sm text-warn">
+                  We can&apos;t send text messages yet, so the link hasn&apos;t reached {w.reception_phone ?? "the reception"}. Add the reception&apos;s email (the pencil above) and we&apos;ll email it, or our team will confirm with them by phone.
+                </p>
+              )}
               {["sent", "expired", "declined"].includes(w.confirm_status) && (
                 <div className="mt-3 flex flex-wrap items-center gap-3 text-xs text-ink-3">
                   {w.dev_link && <span className="rounded-lg border border-dashed border-brand/40 px-2 py-1">Test mode, no SMS sent. Reception link: <a href={w.dev_link} target="_blank" rel="noreferrer" className="font-semibold text-brand">{w.dev_link.slice(0, 22)}…</a></span>}
@@ -372,6 +385,82 @@ function Facilities({ s, opts }: { s: Onboarding; opts: Options }) {
   );
 }
 
+/**
+ * Correct a facility after adding it (product review 3.3). The server decides what
+ * needs checking again; this form says so before saving, so nothing comes as a surprise.
+ */
+function FacilityEdit({ w, opts, onDone }: { w: Workplace; opts: Options; onDone: () => void }) {
+  const save = useSave((b: object) => put<Onboarding>(`/api/doctor/onboarding/workplaces/${w.id}`, b), "Facility updated");
+  const fromList = !!w.ogd_hospital_id;
+  const [f, setF] = useState({
+    name: w.clinic.name, address: w.clinic.address, locality: w.clinic.locality === w.district ? "" : w.clinic.locality,
+    state: w.state, district: w.district, pincode: w.pincode,
+    reception_phone: w.reception_phone ?? "", reception_email: w.reception_email ?? "", rohini_id: w.rohini_id ?? "",
+  });
+  const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => setF((x) => ({ ...x, [k]: e.target.value }));
+  // Map pin (review 2.1): lets patients' browsers estimate travel time. Changes at once.
+  const [pinText, setPinText] = useState(w.clinic.latitude != null ? `${w.clinic.latitude}, ${w.clinic.longitude}` : "");
+  const [locating, setLocating] = useState(false);
+  const pin = pinText.trim() ? parseLatLng(pinText) : null;
+  const pinBad = !!pinText.trim() && !pin;
+  const hereNow = () => {
+    setLocating(true);
+    navigator.geolocation?.getCurrentPosition(
+      (p) => { setPinText(`${p.coords.latitude.toFixed(6)}, ${p.coords.longitude.toFixed(6)}`); setLocating(false); },
+      () => setLocating(false),
+      { enableHighAccuracy: true, timeout: 15_000 },
+    );
+  };
+  const before = { name: w.clinic.name, address: w.clinic.address, state: w.state, district: w.district, pincode: w.pincode };
+  const facilityChanged = (Object.keys(before) as (keyof typeof before)[]).some((k) => f[k].trim() !== before[k])
+    || (w.kind === "private_hospital" && f.rohini_id.trim() !== (w.rohini_id ?? ""));
+  const contactChanged = f.reception_phone.trim() !== (w.reception_phone ?? "") || f.reception_email.trim().toLowerCase() !== (w.reception_email ?? "");
+  const recheck = facilityChanged || contactChanged;
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (pinBad) return;
+        if (recheck && w.bookable && !window.confirm(`Patients can't book you at ${w.clinic.name} until it's checked again. Bookings already made are kept. Save?`)) return;
+        save.mutate({ ...f, reception_phone: f.reception_phone.trim() || null, reception_email: f.reception_email.trim() || null, rohini_id: f.rohini_id.trim() || null, latitude: pin?.lat ?? null, longitude: pin?.lng ?? null }, { onSuccess: onDone });
+      }}
+      className="mt-4 space-y-4 rounded-2xl bg-mint-50 p-4"
+    >
+      <fieldset disabled={fromList} className="grid gap-4 sm:grid-cols-2">
+        <Field label={w.kind === "clinic" ? "Clinic name" : "Hospital name"}><input value={f.name} onChange={set("name")} required minLength={3} className="field" /></Field>
+        <Field label="Full address"><input value={f.address} onChange={set("address")} required minLength={5} className="field" /></Field>
+        <Field label="State"><select value={f.state} onChange={set("state")} className="field">{opts.states.map((x) => <option key={x}>{x}</option>)}</select></Field>
+        <Field label="District"><input value={f.district} onChange={set("district")} required minLength={2} className="field" /></Field>
+        <Field label="Pincode"><input value={f.pincode} onChange={set("pincode")} required pattern="\d{6}" className="field num" /></Field>
+        {w.kind === "private_hospital" && <Field label="ROHINI ID" hint="Optional"><input value={f.rohini_id} onChange={set("rohini_id")} className="field num" /></Field>}
+      </fieldset>
+      {fromList && <p className="text-xs text-ink-3">Picked from the national hospital list, so the name and address come from there. If it&apos;s the wrong hospital, remove it and add the right one.</p>}
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Field label="Area / locality" hint="Optional, changes straight away"><input value={f.locality} onChange={set("locality")} maxLength={80} className="field" /></Field>
+        <Field label="Map location" hint={pinBad ? "Paste a Google Maps link that shows the coordinates, or type them like 12.9716, 77.5946. Short maps.app.goo.gl links don't carry them." : "Optional. Lets patients estimate travel time. Paste a Google Maps link or coordinates."}>
+          <div className="flex gap-2">
+            <input value={pinText} onChange={(e) => setPinText(e.target.value)} placeholder="12.9716, 77.5946" className={cx("field min-w-0 flex-1", pinBad && "ring-2 ring-danger/40")} />
+            <button type="button" onClick={hereNow} disabled={locating} className="btn btn-ghost btn-sm shrink-0" title="Use this device's location: only when you're at the facility">{locating ? <Spinner /> : "I'm here"}</button>
+          </div>
+          {pin && <a href={`https://www.google.com/maps?q=${pin.lat},${pin.lng}`} target="_blank" rel="noreferrer" className="mt-1 inline-block text-xs font-semibold text-brand">Check the pin on a map</a>}
+        </Field>
+        <Field label="Reception or admin phone" hint="Not your own number"><input value={f.reception_phone} onChange={set("reception_phone")} type="tel" className="field" /></Field>
+        <Field label="Reception or admin email" hint="At least one of phone or email"><input value={f.reception_email} onChange={set("reception_email")} type="email" className="field" /></Field>
+      </div>
+      {recheck && (
+        <p className="rounded-xl bg-[#fffbeb] px-3 py-2 text-sm text-warn">
+          {facilityChanged ? "A new name, address or licence detail is checked again by our team, and the facility's reception confirms you again." : "We'll send the new reception contact a link to confirm you work there."}
+          {w.bookable && " Until then patients can't book you here. Bookings already made are kept."}
+        </p>
+      )}
+      <div className="flex justify-end gap-2">
+        <button type="button" onClick={onDone} className="btn btn-ghost"><X className="size-4" /> Cancel</button>
+        <button disabled={save.isPending} className="btn btn-primary">{save.isPending ? <Spinner className="text-white" /> : recheck ? "Save and send for checking" : "Save"}</button>
+      </div>
+    </form>
+  );
+}
+
 // ---------------------------------------------------------------- schedule and fee
 
 type Rule = { weekday: number; start_time: string; end_time: string };
@@ -423,7 +512,7 @@ function SubmitSection({ s }: { s: Onboarding }) {
     <section className="rounded-2xl border border-line bg-white p-6">
       <Head title={s.profile.status === "draft" ? "Submit for review" : "Send for review again"} sub="We aim to review within 24 hours." />
       {s.missing.length ? <ul className="mt-4 list-disc space-y-1 pl-5 text-sm text-ink-2">{s.missing.map((m) => <li key={m}>{m}</li>)}</ul> : <p className="mt-4 text-sm text-brand-800">Everything&apos;s in place.</p>}
-      <label className="mt-4 flex items-start gap-2 text-sm text-ink-2"><input type="checkbox" checked={agree} onChange={(e) => setAgree(e.target.checked)} className="mt-1" /> I confirm these details are true and agree to the DocConnect doctor terms and privacy notice.</label>
+      <label className="mt-4 flex items-start gap-2 text-sm text-ink-2"><input type="checkbox" checked={agree} onChange={(e) => setAgree(e.target.checked)} className="mt-1" /> <span>I confirm these details are true and agree to the DocConnect <a href="/legal/doctor-terms" target="_blank" rel="noopener" className="font-semibold text-brand underline underline-offset-2">doctor terms</a> and <a href="/legal/privacy" target="_blank" rel="noopener" className="font-semibold text-brand underline underline-offset-2">privacy notice</a>.</span></label>
       <div className="mt-4 flex justify-end"><button onClick={() => submit.mutate(undefined)} disabled={!agree || submit.isPending || s.missing.length > 0} className="btn btn-primary h-12 px-7">{submit.isPending ? <Spinner className="text-white" /> : <>Submit <ArrowRight className="size-4" /></>}</button></div>
     </section>
   );

@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect } from "react";
-import { CalendarDays, ClipboardList, LogOut, QrCode, Radio, UserRound } from "lucide-react";
+import { CalendarDays, ClipboardList, ConciergeBell, LogOut, QrCode, Radio, UserRound, Video } from "lucide-react";
 import { Avatar, cx, Logo, PageLoader } from "@/components/ui";
 import { useLogout, useMe } from "@/lib/session";
 import { InboxBell } from "@/components/patient/inbox";
@@ -12,6 +12,8 @@ const NAV = [
   { href: "/doctor", label: "Live queue", icon: Radio },
   { href: "/doctor/appointments", label: "Appointments", icon: ClipboardList },
   { href: "/doctor/schedule", label: "Schedule", icon: CalendarDays },
+  { href: "/doctor/video", label: "Video consults", icon: Video },
+  { href: "/doctor/desk", label: "Front desk", icon: ConciergeBell },
   { href: "/doctor/tools", label: "Clinic tools", icon: QrCode },
   { href: "/doctor/profile", label: "Profile", icon: UserRound },
 ];
@@ -30,9 +32,17 @@ export function DoctorShell({ children }: { children: React.ReactNode }) {
   return (
     <div className="min-h-dvh bg-mint-50 lg:grid lg:grid-cols-[248px_1fr]">
       <aside className="dc-sidebar sticky top-0 z-30 flex flex-col bg-brand-900 text-white lg:h-dvh">
-        <div className="flex items-center justify-between px-5 py-5">
-          <Logo dark href="/doctor" />
-          <div className="flex items-center gap-2">
+        {/* The full logo is wider than the 248px desktop sidebar once the bell sits beside
+            it, so it used to slide under the bell (product review 3.4). The sidebar shows
+            the compact mark with the product name beneath; the mobile top bar has room
+            for the full logo. */}
+        <div className="flex items-center justify-between gap-3 px-5 py-5">
+          <div className="min-w-0">
+            <span className="lg:hidden"><Logo dark href="/doctor" /></span>
+            <span className="hidden lg:block"><Logo dark href="/doctor" compact /></span>
+            <div className="eyebrow mt-1.5 hidden !text-[9px] text-white/50 lg:block">DocConnect · for doctors</div>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
             <span className="eyebrow rounded-full bg-white/10 px-2 py-1 !text-[9px] text-lime lg:hidden">Doctor</span>
             {me && !notLive && <InboxBell portal="doctor" dark align="left" />}
           </div>

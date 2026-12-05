@@ -24,7 +24,7 @@ export default function CheckIn() {
   const [reason, setReason] = useState("");
 
   const { data: q, error } = useQuery({ queryKey: ["tv", practiceId], queryFn: () => api<ClinicQueue>(`/api/clinic-queue/${practiceId}`), refetchInterval: 15_000 });
-  const { data: appts } = useQuery({ queryKey: ["my-appointments"], queryFn: () => api<Appointment[]>("/api/patient/appointments"), enabled: !!me });
+  const { data: appts } = useQuery({ queryKey: ["my-appointments", "upcoming"], queryFn: () => api<Appointment[]>("/api/patient/appointments?scope=upcoming"), enabled: !!me });
   const { data: profiles } = useQuery({ queryKey: ["profiles"], queryFn: () => api<Profile[]>("/api/patient/profiles"), enabled: !!me });
   useEffect(() => { if (profiles && profileId === null) setProfileId(profiles.find((p) => p.relation === "self")?.id ?? profiles[0]?.id ?? null); }, [profiles, profileId]);
 
